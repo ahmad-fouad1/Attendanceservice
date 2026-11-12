@@ -1,0 +1,18 @@
+{
+  "branch_id": "REPLACE_WITH_BRANCH_ID",
+  "device_id": "K30-BRANCH-01",
+  "device_model": "ZKTeco K30",
+  "device_ip": "192.168.1.201",
+  "device_port": 4370,
+  "device_comm_password": 0,
+  "device_timeout_seconds": 15,
+  "api_url": "http://localhost:8000/api/v1/attendance/ingest",
+  "api_token": "REPLACE_WITH_BRANCH_SPECIFIC_LONG_RANDOM_TOKEN",
+  "timezone": "Africa/Cairo",
+  "initial_lookback_hours": 24,
+  "overlap_hours": 24,
+  "batch_size": 200,
+  "http_timeout_seconds": 45,
+  "clock_skew_warning_seconds": 120,
+  "poll_interval_seconds": 300
+}

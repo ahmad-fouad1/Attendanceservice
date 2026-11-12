@@ -1,0 +1,23 @@
+{
+  "name": "attendance-project",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": "^22.12.0 || >=24.0.0"
+  },
+  "scripts": {
+    "dev": "npm run dev:frontend",
+    "dev:frontend": "npm --prefix \"Attendance web\" run dev",
+    "dev:backend": "npm --prefix \"Attedance API\" run dev",
+    "env:init": "npm --prefix \"Attedance API\" run env:init",
+    "build": "npm run build:backend && npm run build:frontend",
+    "build:backend": "npm --prefix \"Attedance API\" run build",
+    "build:frontend": "npm --prefix \"Attendance web\" run build",
+    "typecheck": "npm run typecheck:backend && npm run typecheck:frontend",
+    "typecheck:backend": "npm --prefix \"Attedance API\" run typecheck",
+    "typecheck:frontend": "npm --prefix \"Attendance web\" run typecheck",
+    "test": "npm run test:backend && npm run test:frontend",
+    "test:backend": "npm --prefix \"Attedance API\" test",
+    "test:frontend": "npm --prefix \"Attendance web\" test"
+  }
+}

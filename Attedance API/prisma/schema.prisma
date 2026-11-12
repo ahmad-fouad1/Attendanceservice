@@ -1,0 +1,79 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/client"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// A branch owns its API credential and all registered fingerprint devices.
+model Branch {
+  id           String   @id
+  name         String
+  apiTokenHash String   @unique
+  devices      Device[]
+}
+
+// Device identity is scoped to a branch; the compound primary key is also
+// the relation target used by AttendanceRecord.
+model Device {
+  branchId          String
+  id                String
+  model             String
+  ipAddress         String
+  isActive          Boolean            @default(true)
+  createdAt         DateTime           @default(now())
+  branch            Branch             @relation(fields: [branchId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  attendanceRecords AttendanceRecord[]
+
+  @@id([branchId, id])
+}
+
+// Immutable attendance events. recordKey is the idempotency key shared with
+// the Windows agent's local outbox, making retries safe after a lost ACK.
+model AttendanceRecord {
+  recordKey       String   @id
+  branchId        String
+  deviceId        String
+  employeeId      String
+  deviceRecordUid Int
+  occurredAtUtc   DateTime
+  occurredAtLocal String
+  timeZone        String
+  status          Int
+  punch           Int
+  schemaVersion   Int
+  deviceIp        String
+  deviceModel     String
+  sentAtUtc       DateTime
+  receivedAtUtc   DateTime @default(now())
+  device          Device   @relation(fields: [branchId, deviceId], references: [branchId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([branchId, occurredAtUtc])
+  @@index([branchId, deviceId, occurredAtUtc])
+  @@index([branchId, employeeId, occurredAtUtc])
+  @@index([occurredAtUtc, recordKey])
+  @@index([occurredAtLocal])
+}
+
+model Session {
+  idHash               String   @id
+  encryptedAccessToken String
+  encryptedIdToken     String
+  subject              String
+  expiresAt            DateTime
+
+  @@index([expiresAt])
+}
+
+model AuthTransaction {
+  idHash       String   @id
+  state        String
+  nonce        String
+  codeVerifier String
+  returnTo     String
+  expiresAt    DateTime
+
+  @@index([expiresAt])
+}

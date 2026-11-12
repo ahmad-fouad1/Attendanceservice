@@ -1,0 +1,23 @@
+# Secrets and machine-specific configuration
+Attendance service/config.json
+Attendance service/.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+!.env.production.example
+
+# Generated artifacts and local databases
+node_modules/
+dist/
+generated/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Editor/OS noise
+.vscode/
+.DS_Store
+Thumbs.db
