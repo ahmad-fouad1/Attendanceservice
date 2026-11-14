@@ -1,0 +1,615 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
+import Database from 'better-sqlite3';
+import { loadConfig, validateServiceUrl } from '../dist/src/config.js';
+import { humanBoundary } from '../dist/src/human-boundary.js';
+import { createAuthRouter } from '../dist/src/routes/auth.routes.js';
+import { createRecordsRouter, csvCell, parseFrom, parseLimit, strictQuery } from '../dist/src/routes/records.routes.js';
+import { createBranchesRouter } from '../dist/src/routes/branches.routes.js';
+import { createAdminsRouter } from '../dist/src/routes/admins.routes.js';
+import { adminView, authenticateAdmin, createAdminSession, hashId, randomId } from '../dist/src/services/admin-auth.service.js';
+import { hashPassword, verifyPassword } from '../dist/src/services/password.service.js';
+
+// No listeners, external requests, persistent databases, or production secrets are used by these tests.
+const env = parseEnv(readFileSync(new URL('../.env.example', import.meta.url), 'utf8'));
+const config = loadConfig(env);
+
+class MockResponse extends EventEmitter {
+  locals = {};
+  headers = {};
+  statusCode = 200;
+  chunks = [];
+  destroyed = false;
+  writableEnded = false;
+  backpressure = false;
+  status(value) { this.statusCode = value; return this; }
+  setHeader(name, value) { this.headers[name.toLowerCase()] = value; }
+  vary(name) { this.headers.vary = [this.headers.vary, name].filter(Boolean).join(', '); }
+  json(value) { this.body = value; return this; }
+  write(value) {
+    this.chunks.push(value);
+    if (this.disconnectOnWrite) { this.destroyed = true; queueMicrotask(() => this.emit('close')); return false; }
+    if (this.backpressure) { queueMicrotask(() => this.emit('drain')); return false; }
+    return true;
+  }
+  end() { this.writableEnded = true; }
+}
+function request(originalUrl, headers = {}, method = 'GET', body = undefined) {
+  const req = { originalUrl, url: originalUrl, headers, method, get: (name) => headers[name.toLowerCase()] };
+  if (body !== undefined) { req.body = body; req._body = true; }
+  return req;
+}
+async function invoke(router, method, path, req, res = new MockResponse(), params = {}) {
+  const route = router.stack.find((layer) => layer.route?.path === path && layer.route.methods[method.toLowerCase()]);
+  assert.ok(route, `route ${method} ${path} exists`);
+  req.params = params;
+  for (const layer of route.route.stack) {
+    let next = false;
+    await layer.handle(req, res, (error) => { if (error) throw error; next = true; });
+    if (!next) break;
+  }
+  return res;
+}
+const status = (expected) => (error) => error.status === expected;
+
+function fixture() {
+  const admins = new Map();
+  const sessions = new Map();
+  const branches = new Map();
+  const devices = new Map();
+  const attendance = [];
+  const deviceKey = (branchId, id) => `${branchId}/${id}`;
+  const calls = { queries: [] };
+  const db = {
+    admin: {
+      async findUnique({ where }) {
+        for (const admin of admins.values()) {
+          if (where.id !== undefined && admin.id === where.id) return admin;
+          if (where.phone !== undefined && admin.phone === where.phone) return admin;
+          if (where.email !== undefined && admin.email === where.email) return admin;
+        }
+        return null;
+      },
+      async findMany({ orderBy } = {}) {
+        const rows = [...admins.values()].sort((a, b) => a.createdAt - b.createdAt);
+        if (orderBy?.createdAt === 'desc') rows.reverse();
+        return rows;
+      },
+      async create({ data }) {
+        const existing = [...admins.values()];
+        if (existing.some((admin) => admin.phone === data.phone)
+          || (data.email && existing.some((admin) => admin.email === data.email))) {
+          throw Object.assign(new Error('unique'), { code: 'P2002' });
+        }
+        const admin = {
+          ...data, email: data.email ?? null, gender: data.gender ?? null, branchId: data.branchId ?? null,
+          status: data.status ?? 'ACTIVE', createdAt: new Date(), updatedAt: new Date(),
+        };
+        admins.set(admin.id, admin);
+        return admin;
+      },
+      async count({ where = {} }) {
+        return [...admins.values()].filter((admin) =>
+          (where.status === undefined || admin.status === where.status)
+          && (where.branchId === undefined || admin.branchId === where.branchId)).length;
+      },
+      async delete({ where }) {
+        const admin = admins.get(where.id);
+        if (!admin) throw Object.assign(new Error('missing'), { code: 'P2025' });
+        admins.delete(where.id);
+        for (const [key, session] of sessions) {
+          if (session.adminId === admin.id) sessions.delete(key);
+        }
+        return admin;
+      },
+    },
+    adminSession: {
+      async findUnique({ where }) {
+        const session = sessions.get(where.idHash);
+        if (!session) return null;
+        return { ...session, admin: admins.get(session.adminId) };
+      },
+      async create({ data }) { sessions.set(data.idHash, data); return data; },
+      async deleteMany({ where }) {
+        let count = 0;
+        for (const [key, value] of sessions) {
+          if (where.idHash && where.idHash !== key) continue;
+          if (where.expiresAt?.lte && !(value.expiresAt <= where.expiresAt.lte)) continue;
+          sessions.delete(key); count++;
+        }
+        return { count };
+      },
+    },
+    branch: {
+      async findMany({ orderBy, where } = {}) {
+        const rows = [...branches.values()]
+          .filter((branch) => !where?.id?.in || where.id.in.includes(branch.id))
+          .sort((a, b) => a.id.localeCompare(b.id));
+        if (orderBy?.id === 'desc') rows.reverse();
+        return rows.map((branch) => ({
+          id: branch.id,
+          name: branch.name,
+          _count: { devices: [...devices.values()].filter((device) => device.branchId === branch.id).length },
+        }));
+      },
+      async findUnique({ where, select }) {
+        const branch = branches.get(where.id);
+        if (!branch) return null;
+        if (select?.devices) {
+          const take = select.devices.take ?? Infinity;
+          return {
+            id: branch.id,
+            devices: [...devices.values()]
+              .filter((device) => device.branchId === branch.id)
+              .slice(0, take)
+              .map((device) => ({ id: device.id })),
+          };
+        }
+        return branch;
+      },
+      async create({ data }) {
+        if (branches.has(data.id)
+          || [...branches.values()].some((branch) => branch.apiTokenHash === data.apiTokenHash)) {
+          throw Object.assign(new Error('unique'), { code: 'P2002' });
+        }
+        const branch = { id: data.id, name: data.name, apiTokenHash: data.apiTokenHash };
+        branches.set(data.id, branch);
+        return { id: branch.id, name: branch.name };
+      },
+      async delete({ where }) {
+        const branch = branches.get(where.id);
+        if (!branch) throw Object.assign(new Error('missing'), { code: 'P2025' });
+        branches.delete(where.id);
+        return branch;
+      },
+    },
+    device: {
+      async findMany({ where }) {
+        return [...devices.values()]
+          .filter((device) => device.branchId === where.branchId)
+          .sort((a, b) => a.id.localeCompare(b.id))
+          .map((device) => ({
+            id: device.id,
+            model: device.model,
+            ipAddress: device.ipAddress,
+            isActive: device.isActive,
+            createdAt: device.createdAt,
+            _count: {
+              attendanceRecords: attendance.filter((record) =>
+                record.branchId === device.branchId && record.deviceId === device.id).length,
+            },
+          }));
+      },
+      async findUnique({ where, select }) {
+        const key = where.branchId_id ?? where;
+        const device = devices.get(deviceKey(key.branchId, key.id));
+        if (!device) return null;
+        if (select?.attendanceRecords) {
+          const take = select.attendanceRecords.take ?? Infinity;
+          return {
+            id: device.id,
+            attendanceRecords: attendance
+              .filter((record) => record.branchId === device.branchId && record.deviceId === device.id)
+              .slice(0, take)
+              .map((record) => ({ recordKey: record.recordKey })),
+          };
+        }
+        return device;
+      },
+      async create({ data }) {
+        if (devices.has(deviceKey(data.branchId, data.id))) {
+          throw Object.assign(new Error('unique'), { code: 'P2002' });
+        }
+        const device = {
+          ...data, isActive: true, createdAt: new Date('2026-01-01T00:00:00Z'),
+        };
+        devices.set(deviceKey(data.branchId, data.id), device);
+        return device;
+      },
+      async delete({ where }) {
+        const key = where.branchId_id;
+        if (attendance.some((record) => record.branchId === key.branchId && record.deviceId === key.id)) {
+          throw Object.assign(new Error('foreign key'), { code: 'P2003' });
+        }
+        const mapKey = deviceKey(key.branchId, key.id);
+        const device = devices.get(mapKey);
+        if (!device) throw Object.assign(new Error('missing'), { code: 'P2025' });
+        devices.delete(mapKey);
+        return device;
+      },
+    },
+    attendanceRecord: {
+      async findMany(query) { calls.queries.push(query); return []; },
+      async aggregate() { return { _max: { occurredAtLocal: null } }; },
+      async groupBy() {
+        const counts = new Map();
+        for (const record of attendance) {
+          counts.set(record.branchId, (counts.get(record.branchId) ?? 0) + 1);
+        }
+        return [...counts].map(([branchId, count]) => ({ branchId, _count: { _all: count } }));
+      },
+    },
+    async $transaction(callback) { return callback(db); },
+  };
+  const auth = createAuthRouter({ db });
+  const records = createRecordsRouter({ db });
+  const branchesRouter = createBranchesRouter({ db });
+  const adminsRouter = createAdminsRouter({ db });
+  async function addAdmin(overrides = {}) {
+    const admin = {
+      id: randomUUID(), name: 'مدير', phone: '01012345678', email: null, gender: null,
+      status: 'ACTIVE', branchId: null, createdAt: new Date(), updatedAt: new Date(),
+      passwordHash: await hashPassword('password123'), ...overrides,
+    };
+    admins.set(admin.id, admin);
+    return admin;
+  }
+  async function authHeaders(admin) {
+    const { token } = await createAdminSession(db, admin.id);
+    return { authorization: `Bearer ${token}` };
+  }
+  const login = (body) => invoke(auth, 'POST', '/login', request('/api/v1/auth/login', { 'content-type': 'application/json' }, 'POST', body));
+  return {
+    admins, sessions, calls, db, auth, records, addAdmin, authHeaders, login,
+    branchesRouter, branchRows: branches, deviceRows: devices, attendance, adminsRouter,
+  };
+}
+
+test('configuration requires every value and validates ports and development URLs', () => {
+  for (const name of Object.keys(env)) {
+    if (name.startsWith('#')) continue;
+    assert.throws(() => loadConfig({ ...env, [name]: '' }), (error) => error.message.includes(name));
+  }
+  assert.throws(() => loadConfig({ ...env, PORT: '1e3' }));
+  assert.throws(() => loadConfig({ ...env, FRONTEND_URL: 'http://10.1.1.1' }));
+  assert.throws(() => loadConfig({ ...env, FRONTEND_URL: env.API_BASE_URL }));
+});
+
+test('production guards HTTPS and local/private IPs, but permits wildcard bind host', () => {
+  const production = parseEnv(readFileSync(new URL('../.env.production.example', import.meta.url), 'utf8'));
+  assert.throws(() => loadConfig(production), (error) => error.message.includes('FRONTEND_URL'));
+  assert.equal(loadConfig({ ...production, FRONTEND_URL: 'https://attendance.example.com',
+    API_BASE_URL: 'https://api.attendance.example.com' }).host, production.HOST);
+  for (const url of ['http://public.example.org', 'https://localhost', 'https://127.0.0.1', 'https://10.0.0.1',
+    'https://172.16.0.1', 'https://192.168.1.2', 'https://169.254.1.1', 'https://[::1]', 'https://[fc00::1]',
+    'https://[::ffff:192.168.1.1]', 'https://oidc.local', 'https://oidc.internal']) {
+    assert.throws(() => validateServiceUrl(url, true, 'test URL'));
+  }
+});
+
+test('scrypt hashing round-trips, rejects wrong passwords and malformed stored values, and hides plaintext', async () => {
+  const stored = await hashPassword('password123');
+  assert.ok(stored.startsWith('scrypt$'));
+  assert.ok(!stored.includes('password123'));
+  assert.equal(await verifyPassword('password123', stored), true);
+  assert.equal(await verifyPassword('password124', stored), false);
+  assert.equal(await verifyPassword('password123', 'not-a-hash'), false);
+  assert.equal(await verifyPassword('password123', 'scrypt$abc$8$1$00$00'), false);
+  assert.equal(await verifyPassword('password123', 'scrypt$16384$8$1$$'), false);
+  const other = await hashPassword('password123');
+  assert.notEqual(stored, other); // random salt
+});
+
+test('login issues a bearer token and admin view for valid active credentials', async () => {
+  const f = fixture(); const admin = await f.addAdmin();
+  const res = await f.login({ phone: admin.phone, password: 'password123' });
+  assert.equal(res.body.ok, true);
+  assert.match(res.body.accessToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.ok(res.body.expiresAt);
+  assert.deepEqual(res.body.admin, adminView(admin));
+  assert.ok(!JSON.stringify(res.body).includes(admin.passwordHash));
+  assert.ok(f.sessions.has(hashId(res.body.accessToken)));
+});
+
+test('login rejects bad credentials, unknown phone, inactive accounts, and invalid payloads', async () => {
+  const f = fixture(); const admin = await f.addAdmin();
+  await assert.rejects(() => f.login({ phone: admin.phone, password: 'wrong-password' }), status(401));
+  await assert.rejects(() => f.login({ phone: '01099999999', password: 'password123' }), status(401));
+  await assert.rejects(() => f.login({ phone: '123', password: 'password123' }), status(400));
+  await assert.rejects(() => f.login({ phone: admin.phone }), status(400));
+  await assert.rejects(() => f.login(null), status(400));
+  assert.equal(f.sessions.size, 0);
+  const disabled = await f.addAdmin({ phone: '01022222222', status: 'DISABLED' });
+  await assert.rejects(() => f.login({ phone: disabled.phone, password: 'password123' }), status(401));
+  assert.equal(f.sessions.size, 0);
+});
+
+test('authenticateAdmin requires a well-formed bearer token mapped to an active, unexpired session', async () => {
+  const f = fixture(); const admin = await f.addAdmin();
+  const middleware = authenticateAdmin(f.db);
+  for (const headers of [{}, { authorization: 'Basic abc' }, { authorization: 'Bearer short' }, { authorization: `Bearer ${randomId()}` }]) {
+    await assert.rejects(() => middleware(request('/api/v1/auth/session', headers), new MockResponse(), () => {}), status(401));
+  }
+  const headers = await f.authHeaders(admin);
+  const res = new MockResponse(); let proceeded = false;
+  await middleware(request('/api/v1/auth/session', headers), res, () => { proceeded = true; });
+  assert.ok(proceeded);
+  assert.equal(res.locals.admin.id, admin.id);
+});
+
+test('expired sessions are removed and inactive accounts are refused on every request', async () => {
+  const f = fixture(); const admin = await f.addAdmin();
+  const headers = await f.authHeaders(admin);
+  [...f.sessions.values()][0].expiresAt = new Date(Date.now() - 1);
+  await assert.rejects(() => invoke(f.auth, 'GET', '/session', request('/api/v1/auth/session', headers)), status(401));
+  assert.equal(f.sessions.size, 0);
+  const disabled = await f.addAdmin({ phone: '01033333333' });
+  const disabledHeaders = await f.authHeaders(disabled);
+  disabled.status = 'LOCKED';
+  await assert.rejects(() => invoke(f.auth, 'GET', '/session', request('/api/v1/auth/session', disabledHeaders)), status(401));
+});
+
+test('session returns the admin view and logout revokes the bearer token', async () => {
+  const f = fixture(); const admin = await f.addAdmin();
+  const headers = await f.authHeaders(admin);
+  const session = await invoke(f.auth, 'GET', '/session', request('/api/v1/auth/session', headers));
+  assert.deepEqual(session.body, { ok: true, admin: adminView(admin) });
+  const logout = await invoke(f.auth, 'POST', '/logout', request('/api/v1/auth/logout', headers, 'POST'));
+  assert.equal(logout.body.ok, true);
+  assert.equal(f.sessions.size, 0);
+  await assert.rejects(() => invoke(f.auth, 'GET', '/session', request('/api/v1/auth/session', headers)), status(401));
+});
+
+test('any active admin has full authority over records and export (no permission tiers)', async () => {
+  const f = fixture(); const admin = await f.addAdmin();
+  const headers = await f.authHeaders(admin);
+  await invoke(f.records, 'GET', '/records', request('/api/v1/attendance/records', headers));
+  await assert.rejects(() => invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-01-01', headers)),
+    (error) => error.status === 404 && error.code === 'NO_RECORDS');
+  await assert.rejects(() => invoke(f.records, 'GET', '/records', request('/api/v1/attendance/records')), status(401));
+});
+
+test('security headers and credentialed CORS allow the Authorization header', () => {
+  const boundary = humanBoundary(config, ['GET', 'POST']); const res = new MockResponse();
+  boundary(request('/api/v1/auth/session', { origin: config.frontendUrl }), res, () => {});
+  assert.equal(res.headers['access-control-allow-origin'], config.frontendUrl);
+  assert.equal(res.headers['access-control-allow-credentials'], 'true');
+  assert.equal(res.headers['cache-control'], 'no-store');
+  assert.equal(res.headers['x-content-type-options'], 'nosniff');
+  assert.throws(() => boundary(request('/', { origin: 'https://evil.invalid' }), new MockResponse(), () => {}), status(403));
+  const preflight = new MockResponse();
+  boundary(request('/', { origin: config.frontendUrl, 'access-control-request-method': 'POST', 'access-control-request-headers': 'Content-Type, Authorization' }, 'OPTIONS'), preflight, () => {});
+  assert.equal(preflight.statusCode, 204);
+  assert.equal(preflight.headers['access-control-allow-headers'], 'Accept, Content-Type, Authorization');
+  const badPreflight = new MockResponse();
+  assert.throws(() => boundary(request('/', { origin: config.frontendUrl, 'access-control-request-method': 'POST', 'access-control-request-headers': 'X-evil' }, 'OPTIONS'), badPreflight, () => {}), status(403));
+});
+
+test('branch administration requires an admin session', async () => {
+  const f = fixture();
+  const branchRequest = () => request('/api/v1/attendance/branches');
+  await assert.rejects(() => invoke(f.branchesRouter, 'GET', '/branches', branchRequest()), status(401));
+  await assert.rejects(() => invoke(f.branchesRouter, 'POST', '/branches',
+    request('/api/v1/attendance/branches', {}, 'POST', { id: 'branch-local', name: 'Local' })), status(401));
+  await assert.rejects(() => invoke(f.branchesRouter, 'DELETE', '/branches/:branchId',
+    request('/api/v1/attendance/branches/branch-local', {}, 'DELETE'), undefined, { branchId: 'branch-local' }), status(401));
+});
+
+test('branch creation returns a one-time token, lists counts, and deletes empty branches', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const created = await invoke(f.branchesRouter, 'POST', '/branches',
+    request('/api/v1/attendance/branches', { ...headers, 'content-type': 'application/json' }, 'POST',
+      { id: 'branch-local', name: 'الفرع الرئيسي' }));
+  assert.equal(created.statusCode, 201);
+  assert.deepEqual(created.body.branch, { id: 'branch-local', name: 'الفرع الرئيسي', deviceCount: 0, recordCount: 0 });
+  assert.match(created.body.apiToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(f.branchRows.get('branch-local').apiTokenHash, hashId(created.body.apiToken));
+
+  const list = await invoke(f.branchesRouter, 'GET', '/branches', request('/api/v1/attendance/branches', headers));
+  assert.deepEqual(list.body, {
+    ok: true,
+    branches: [{ id: 'branch-local', name: 'الفرع الرئيسي', deviceCount: 0, recordCount: 0 }],
+  });
+
+  const deleted = await invoke(f.branchesRouter, 'DELETE', '/branches/:branchId',
+    request('/api/v1/attendance/branches/branch-local', headers, 'DELETE'), undefined, { branchId: 'branch-local' });
+  assert.deepEqual(deleted.body, { ok: true });
+  assert.equal(f.branchRows.size, 0);
+});
+
+test('branch creation validates input and accepts a supplied token without echoing it', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const post = (body) => invoke(f.branchesRouter, 'POST', '/branches',
+    request('/api/v1/attendance/branches', { ...headers, 'content-type': 'application/json' }, 'POST', body));
+  const token = '5O4nbHXD71-s-IP8-H3oDwAOS24wDJMIpmBWXFJ-zZY';
+  const created = await post({ id: 'branch-local', name: 'Local', apiToken: token });
+  assert.equal(created.statusCode, 201);
+  assert.equal(created.body.apiToken, undefined);
+  assert.equal(f.branchRows.get('branch-local').apiTokenHash, hashId(token));
+
+  await assert.rejects(() => post({ id: 'branch-local', name: 'Other' }),
+    (error) => error.status === 409 && error.code === 'BRANCH_EXISTS');
+  await assert.rejects(() => post({ id: 'b4', name: 'Other', apiToken: token }),
+    (error) => error.status === 409 && error.code === 'API_TOKEN_IN_USE');
+  for (const body of [
+    { id: 'bad id', name: 'X' }, { id: 'b5', name: '' }, { id: 'b6', name: 'X', extra: 1 },
+    { id: 'b7', name: 'X', apiToken: 'short' },
+  ]) {
+    await assert.rejects(() => post(body), (error) => error.status === 400 && error.code === 'INVALID_PAYLOAD');
+  }
+});
+
+test('device administration validates input and blocks deletion when history exists', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const jsonHeaders = { ...headers, 'content-type': 'application/json' };
+  await invoke(f.branchesRouter, 'POST', '/branches',
+    request('/api/v1/attendance/branches', jsonHeaders, 'POST', { id: 'branch-local', name: 'الفرع' }));
+  const addDevice = (branchId, body) => invoke(f.branchesRouter, 'POST', '/branches/:branchId/devices',
+    request(`/api/v1/attendance/branches/${branchId}/devices`, jsonHeaders, 'POST', body), undefined, { branchId });
+
+  const created = await addDevice('branch-local', { id: 'K30-BRANCH-01', model: 'ZKTeco K30', ipAddress: '192.168.1.201' });
+  assert.equal(created.statusCode, 201);
+  assert.deepEqual(created.body.device, {
+    branchId: 'branch-local', id: 'K30-BRANCH-01', model: 'ZKTeco K30', ipAddress: '192.168.1.201',
+    isActive: true, recordCount: 0, createdAt: '2026-01-01T00:00:00.000Z',
+  });
+  await assert.rejects(() => addDevice('branch-local', { id: 'K30-BRANCH-01', model: 'x', ipAddress: '192.168.1.2' }),
+    (error) => error.status === 409 && error.code === 'DEVICE_EXISTS');
+  await assert.rejects(() => addDevice('missing', { id: 'D1', model: 'x', ipAddress: '192.168.1.2' }),
+    (error) => error.status === 404 && error.code === 'BRANCH_NOT_FOUND');
+  await assert.rejects(() => addDevice('branch-local', { id: 'D2', model: 'x', ipAddress: '999.1.1.1' }),
+    (error) => error.status === 400 && error.code === 'INVALID_PAYLOAD');
+
+  const list = await invoke(f.branchesRouter, 'GET', '/branches/:branchId/devices',
+    request('/api/v1/attendance/branches/branch-local/devices', headers), undefined, { branchId: 'branch-local' });
+  assert.equal(list.body.devices.length, 1);
+  assert.equal(list.body.devices[0].recordCount, 0);
+
+  f.attendance.push({ branchId: 'branch-local', deviceId: 'K30-BRANCH-01', recordKey: 'key' });
+  const deleteDevice = () => invoke(f.branchesRouter, 'DELETE', '/branches/:branchId/devices/:deviceId',
+    request('/api/v1/attendance/branches/branch-local/devices/K30-BRANCH-01', headers, 'DELETE'),
+    undefined, { branchId: 'branch-local', deviceId: 'K30-BRANCH-01' });
+  const deleteBranch = () => invoke(f.branchesRouter, 'DELETE', '/branches/:branchId',
+    request('/api/v1/attendance/branches/branch-local', headers, 'DELETE'), undefined, { branchId: 'branch-local' });
+
+  await assert.rejects(deleteDevice, (error) => error.status === 409 && error.code === 'DEVICE_HAS_RECORDS');
+  await assert.rejects(deleteBranch, (error) => error.status === 409 && error.code === 'BRANCH_HAS_DEVICES');
+
+  f.attendance.length = 0;
+  assert.deepEqual((await deleteDevice()).body, { ok: true });
+  admin.branchId = 'branch-local';
+  await assert.rejects(deleteBranch, (error) => error.status === 409 && error.code === 'BRANCH_IN_USE');
+  admin.branchId = null;
+  assert.deepEqual((await deleteBranch()).body, { ok: true });
+  assert.equal(f.branchRows.size, 0);
+});
+
+test('queries reject duplicates, unknown parameters, non-integer limits, and rollover dates', () => {
+  assert.equal(parseLimit(null), 50); assert.equal(parseLimit('500'), 500);
+  for (const value of ['0', '501', '1.5', '1e2', '-1', '', '050']) assert.throws(() => parseLimit(value), status(400));
+  for (const query of ['?limit=1&limit=2', '?other=1', '?limit[]=1']) assert.throws(() => strictQuery(`/records${query}`, ['limit']), status(400));
+  assert.equal(parseFrom('2024-02-29'), '2024-02-29');
+  for (const value of [null, '2023-02-29', '2024-02-30', '2024-13-01', '0000-01-01', '2024-1-01']) assert.throws(() => parseFrom(value), status(400));
+});
+
+test('CSV neutralizes formulas after whitespace and escapes quotes, commas, CR, and LF', () => {
+  for (const value of ['=1+1', '+1', '-1', '@SUM(A1)', '\tformula', '\rformula', '   =1', ' \t=1', '\n =1']) {
+    assert.ok(csvCell(value).replace(/^"/, '').startsWith("'"));
+  }
+  assert.equal(csvCell('a,"b"\r\nc'), '"a,""b""\r\nc"'); assert.equal(csvCell('موظف'), 'موظف');
+});
+
+function stored(index, date = '2024-02-29T08:00:00') {
+  return { recordKey: String(index).padStart(64, '0'), employeeId: '=FORMULA', branchId: 'branch', deviceId: 'device',
+    occurredAtUtc: new Date(`${date}Z`), occurredAtLocal: date, timeZone: 'UTC', status: 0, punch: 1,
+    receivedAtUtc: new Date('2024-03-01T00:00:00Z'), device: { branch: { name: 'الفرع' } } };
+}
+
+test('records produce exact DTO and global latest local date with stable UTC/key ordering', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  f.db.attendanceRecord.findMany = async (query) => { assert.equal(query.take, 50); assert.deepEqual(query.orderBy, [{ occurredAtUtc: 'desc' }, { recordKey: 'desc' }]); return [stored(1)]; };
+  f.db.attendanceRecord.aggregate = async () => ({ _max: { occurredAtLocal: '2024-03-02T00:00:00' } });
+  const res = await invoke(f.records, 'GET', '/records', request('/api/v1/attendance/records', headers));
+  assert.equal(res.body.latestDate, '2024-03-02');
+  assert.deepEqual(Object.keys(res.body.records[0]).sort(), ['recordKey', 'employeeId', 'branchId', 'branchName', 'deviceId', 'occurredAtLocal', 'timeZone', 'status', 'punch', 'receivedAtUtc'].sort());
+});
+
+test('CSV streams 1000-row keyset batches and handles backpressure/disconnect', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin); let batches = 0;
+  f.db.attendanceRecord.findMany = async (query) => {
+    assert.equal(query.take, 1000); batches++;
+    if (batches === 1) { assert.equal(query.where.occurredAtLocal.gte, '2024-02-29'); return Array.from({ length: 1000 }, (_, index) => stored(2000 - index)); }
+    assert.equal(query.where.AND[1].OR[1].recordKey.lt, stored(1001).recordKey);
+    return [stored(1000)];
+  };
+  const response = new MockResponse(); response.backpressure = true;
+  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-02-29', headers), response);
+  assert.equal(batches, 2); assert.equal(response.writableEnded, true);
+  const csv = response.chunks.join(''); assert.ok(csv.startsWith('\uFEFF')); assert.ok(csv.includes("'=FORMULA"));
+  assert.equal(csv.split('\r\n').length, 1003); assert.equal(response.listenerCount('drain'), 0);
+  batches = 0; const disconnected = new MockResponse(); disconnected.disconnectOnWrite = true;
+  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-02-29', headers), disconnected);
+  assert.equal(batches, 1); assert.equal(disconnected.listenerCount('drain'), 0);
+});
+
+test('additive SQLite migration creates session tables and global indexes without losing attendance data (memory only)', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec(readFileSync(new URL('../prisma/migrations/202611080001_init/migration.sql', import.meta.url), 'utf8'));
+    db.exec("INSERT INTO Branch (id, name, apiTokenHash) VALUES ('existing', 'existing branch', 'existing-hash')");
+    db.exec(readFileSync(new URL('../prisma/migrations/202611080002_oidc_sessions_records/migration.sql', import.meta.url), 'utf8'));
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM Branch').get().count, 1);
+    for (const table of ['Session', 'AuthTransaction']) assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
+    for (const index of ['AttendanceRecord_occurredAtUtc_recordKey_idx', 'AttendanceRecord_occurredAtLocal_idx']) assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(index));
+  } finally { db.close(); }
+});
+test('admin accounts list profiles with branch names and no credential material', async () => {
+  const f = fixture();
+  const admin = await f.addAdmin({ createdAt: new Date('2026-11-01T00:00:00Z') });
+  const headers = await f.authHeaders(admin);
+  f.branchRows.set('branch-a', { id: 'branch-a', name: 'فرع أ', apiTokenHash: 'hash-a' });
+  await f.addAdmin({ name: 'ندى', phone: '01000000002', branchId: 'branch-a', gender: 'FEMALE',
+    createdAt: new Date('2026-11-02T00:00:00Z') });
+
+  await assert.rejects(() => invoke(f.adminsRouter, 'GET', '/admins',
+    request('/api/v1/attendance/admins')), status(401));
+  const list = await invoke(f.adminsRouter, 'GET', '/admins', request('/api/v1/attendance/admins', headers));
+  assert.equal(list.statusCode, 200);
+  assert.deepEqual(list.body.admins.map((account) => ({
+    name: account.name, branchName: account.branchName, self: account.self, status: account.status,
+  })), [
+    { name: 'مدير', branchName: null, self: true, status: 'ACTIVE' },
+    { name: 'ندى', branchName: 'فرع أ', self: false, status: 'ACTIVE' },
+  ]);
+  assert.ok(!JSON.stringify(list.body).includes('passwordHash'));
+});
+
+test('admin creation activates the account immediately and validates uniqueness', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  f.branchRows.set('branch-a', { id: 'branch-a', name: 'فرع أ', apiTokenHash: 'hash-a' });
+  const jsonHeaders = { ...headers, 'content-type': 'application/json' };
+  const create = (body) => invoke(f.adminsRouter, 'POST', '/admins',
+    request('/api/v1/attendance/admins', jsonHeaders, 'POST', body));
+
+  await assert.rejects(() => invoke(f.adminsRouter, 'POST', '/admins',
+    request('/api/v1/attendance/admins', { 'content-type': 'application/json' }, 'POST',
+      { name: 'ندى', phone: '01000000002', password: 'password123' })), status(401));
+
+  const created = await create({ name: 'ندى', phone: '01000000002', password: 'password123',
+    email: 'nada@example.com', gender: 'FEMALE', branchId: 'branch-a' });
+  assert.equal(created.statusCode, 201);
+  assert.deepEqual(created.body.admin, {
+    id: created.body.admin.id, name: 'ندى', phone: '01000000002', email: 'nada@example.com',
+    gender: 'FEMALE', status: 'ACTIVE', branchId: 'branch-a', branchName: 'فرع أ', self: false,
+    createdAt: created.body.admin.createdAt,
+  });
+  const stored = f.admins.get(created.body.admin.id);
+  assert.equal(stored.status, 'ACTIVE');
+  assert.ok(stored.passwordHash.startsWith('scrypt$'));
+  assert.ok(await verifyPassword('password123', stored.passwordHash));
+  assert.ok(!JSON.stringify(created.body).includes('password123'));
+
+  await assert.rejects(() => create({ name: 'آخر', phone: '01000000002', password: 'password123' }),
+    (error) => error.status === 409 && error.code === 'PHONE_IN_USE');
+  await assert.rejects(() => create({ name: 'آخر', phone: '01000000003', password: 'password123', email: 'nada@example.com' }),
+    (error) => error.status === 409 && error.code === 'EMAIL_IN_USE');
+  await assert.rejects(() => create({ name: 'آخر', phone: '01000000004', password: 'password123', branchId: 'gone' }),
+    (error) => error.status === 404 && error.code === 'BRANCH_NOT_FOUND');
+  await assert.rejects(() => create({ name: 'آخر', phone: '0100000000X', password: 'password123' }), status(400));
+  await assert.rejects(() => create({ name: 'آخر', phone: '01000000005', password: 'short' }), status(400));
+  await assert.rejects(() => create({ name: 'آخر', phone: '01000000005', password: 'password123', role: 'ADMIN' }),
+    status(400));
+  assert.equal(f.admins.size, 2);
+});
+
+test('admin deletion refuses self and revokes the deleted account sessions', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const other = await f.addAdmin({ name: 'ندى', phone: '01000000002' });
+  await f.authHeaders(other);
+  const remove = (id) => invoke(f.adminsRouter, 'DELETE', '/admins/:adminId',
+    request(`/api/v1/attendance/admins/${id}`, headers, 'DELETE'), undefined, { adminId: id });
+
+  await assert.rejects(() => remove(admin.id),
+    (error) => error.status === 409 && error.code === 'CANNOT_DELETE_SELF');
+  await assert.rejects(() => remove('missing'),
+    (error) => error.status === 404 && error.code === 'ADMIN_NOT_FOUND');
+
+  assert.deepEqual((await remove(other.id)).body, { ok: true });
+  assert.equal(f.admins.has(other.id), false);
+  assert.equal([...f.sessions.values()].some((session) => session.adminId === other.id), false);
+  assert.equal(f.admins.size, 1);
+});

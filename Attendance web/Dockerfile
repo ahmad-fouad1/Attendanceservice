@@ -1,9 +1,18 @@
 # syntax=docker/dockerfile:1
 ARG NODE_VERSION=24.18.0
-FROM node:${NODE_VERSION}-trixie-slim AS build
+FROM node:${NODE_VERSION}-trixie-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
+
+FROM deps AS development
+COPY --chown=node:node . .
+RUN mkdir -p node_modules/.vite node_modules/.vite-temp \
+ && chown -R node:node node_modules/.vite node_modules/.vite-temp
+USER node
+CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+
+FROM deps AS build
 COPY . .
 RUN npm run build
 

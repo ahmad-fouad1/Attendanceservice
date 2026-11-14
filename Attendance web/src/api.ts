@@ -1,11 +1,15 @@
-import { validateLogoutUrl } from '../config/environment.ts';
-
-export type SessionUser = {
-  id: string | number;
+export type AdminUser = {
+  id: string;
   name: string;
-  role: string;
-  permissions: string[];
+  phone: string;
+  email: string | null;
+  gender: string | null;
+  status: string;
+  branchId: string | null;
+  createdAt: string;
 };
+
+export type LoginResult = { accessToken: string; expiresAt: string; admin: AdminUser };
 
 export type AttendanceRecord = {
   recordKey: string;
@@ -26,16 +30,42 @@ export type RecordsResponse = {
   records: AttendanceRecord[];
 };
 
+export type Branch = {
+  id: string;
+  name: string;
+  deviceCount: number;
+  recordCount: number;
+};
+
+export type Device = {
+  branchId: string;
+  id: string;
+  model: string;
+  ipAddress: string;
+  isActive: boolean;
+  recordCount: number;
+  createdAt: string;
+};
+
+export type AdminAccount = AdminUser & {
+  branchName: string | null;
+  self: boolean;
+};
+
+export type CreatedBranch = { branch: Branch; apiToken: string | null };
+
 type ErrorKind = 'http' | 'network' | 'timeout' | 'invalid';
 
 export class ApiError extends Error {
   readonly status: number;
   readonly kind: ErrorKind;
-  constructor(kind: ErrorKind, status = 0) {
+  readonly code: string | null;
+  constructor(kind: ErrorKind, status = 0, code: string | null = null) {
     super('تعذّر إكمال الطلب.');
     this.name = 'ApiError';
     this.kind = kind;
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -51,6 +81,13 @@ function identifier(value: unknown): value is string | number {
   return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
 }
 
+function admin(value: unknown): value is AdminUser {
+  return object(value) && typeof value.id === 'string' && typeof value.name === 'string' &&
+    typeof value.phone === 'string' && (value.email === null || typeof value.email === 'string') &&
+    (value.gender === null || typeof value.gender === 'string') && typeof value.status === 'string' &&
+    (value.branchId === null || typeof value.branchId === 'string') && typeof value.createdAt === 'string';
+}
+
 function record(value: unknown): value is AttendanceRecord {
   return object(value) && typeof value.recordKey === 'string' && identifier(value.employeeId) &&
     (value.branchId === null || identifier(value.branchId)) &&
@@ -60,13 +97,44 @@ function record(value: unknown): value is AttendanceRecord {
     typeof value.receivedAtUtc === 'string';
 }
 
-export function createApiClient(apiOrigin: string, development: boolean) {
+function branch(value: unknown): value is Branch {
+  return object(value) && typeof value.id === 'string' && typeof value.name === 'string' &&
+    Number.isInteger(value.deviceCount) && Number.isInteger(value.recordCount);
+}
+
+function device(value: unknown): value is Device {
+  return object(value) && typeof value.branchId === 'string' && typeof value.id === 'string' &&
+    typeof value.model === 'string' && typeof value.ipAddress === 'string' && typeof value.isActive === 'boolean' &&
+    Number.isInteger(value.recordCount) && typeof value.createdAt === 'string';
+}
+
+function adminAccount(value: unknown): value is AdminAccount {
+  if (!admin(value)) return false;
+  const record = value as unknown as Record<string, unknown>;
+  return (record.branchName === null || typeof record.branchName === 'string') && typeof record.self === 'boolean';
+}
+
+function listOf<T>(value: unknown, guard: (item: unknown) => item is T): T[] | null {
+  return Array.isArray(value) && value.every(guard) ? value : null;
+}
+
+export function createApiClient(apiOrigin: string) {
   function endpoint(path: string): URL {
     return new URL(`/api/v1/${path}`, apiOrigin);
   }
 
+  async function failure(response: Response): Promise<ApiError> {
+    let code: string | null = null;
+    try {
+      const value: unknown = await response.json();
+      if (object(value) && object(value.error) && typeof value.error.code === 'string') code = value.error.code;
+    } catch { /* body is not the JSON error contract */ }
+    return new ApiError('http', response.status, code);
+  }
+
   // يشمل المهلة قراءة جسم الاستجابة، وليس وصول الترويسات فقط.
-  async function request<T>(url: URL, signal: AbortSignal, read: (response: Response) => Promise<T>, method = 'GET'): Promise<T> {
+  async function request<T>(url: URL, signal: AbortSignal, read: (response: Response) => Promise<T>,
+    options: { method?: string; token?: string; body?: unknown } = {}): Promise<T> {
     signal.throwIfAborted();
     const controller = new AbortController();
     let timedOut = false;
@@ -77,15 +145,19 @@ export function createApiClient(apiOrigin: string, development: boolean) {
       controller.abort();
     }, 20_000);
     try {
+      const headers: Record<string, string> = { Accept: 'application/json, text/csv' };
+      if (options.token) headers.Authorization = `Bearer ${options.token}`;
+      if (options.body !== undefined) headers['Content-Type'] = 'application/json';
       const response = await fetch(url, {
-        method,
+        method: options.method ?? 'GET',
         credentials: 'include',
         cache: 'no-store',
         redirect: 'error',
         signal: controller.signal,
-        headers: { Accept: 'application/json, text/csv' },
+        headers,
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       });
-      if (!response.ok) throw new ApiError('http', response.status);
+      if (!response.ok) throw await failure(response);
       return await read(response);
     } catch (error) {
       if (signal.aborted) throw new DOMException('أُلغي الطلب.', 'AbortError');
@@ -110,22 +182,21 @@ export function createApiClient(apiOrigin: string, development: boolean) {
   }
 
   return {
-    loginUrl() {
-      const url = endpoint('auth/login');
-      url.searchParams.set('returnTo', '/');
-      return url.href;
+    async login(phone: string, password: string, signal: AbortSignal): Promise<LoginResult> {
+      return request(endpoint('auth/login'), signal, async response => {
+        const value = await json(response);
+        if (typeof value.accessToken !== 'string' || typeof value.expiresAt !== 'string' || !admin(value.admin)) throw new ApiError('invalid');
+        return { accessToken: value.accessToken, expiresAt: value.expiresAt, admin: value.admin };
+      }, { method: 'POST', body: { phone, password } });
     },
-    async session(signal: AbortSignal): Promise<SessionUser> {
+    async session(token: string, signal: AbortSignal): Promise<AdminUser> {
       return request(endpoint('auth/session'), signal, async response => {
         const value = await json(response);
-        const user = value.user;
-        if (!object(user) || !identifier(user.id) || typeof user.name !== 'string' ||
-            typeof user.role !== 'string' || !Array.isArray(user.permissions) ||
-            !user.permissions.every(permission => typeof permission === 'string')) throw new ApiError('invalid');
-        return user as SessionUser;
-      });
+        if (!admin(value.admin)) throw new ApiError('invalid');
+        return value.admin;
+      }, { token });
     },
-    async records(limit: number, signal: AbortSignal): Promise<RecordsResponse> {
+    async records(token: string, limit: number, signal: AbortSignal): Promise<RecordsResponse> {
       if (![25, 50, 100].includes(limit)) throw new ApiError('invalid');
       const url = endpoint('attendance/records');
       url.searchParams.set('limit', String(limit));
@@ -134,9 +205,9 @@ export function createApiClient(apiOrigin: string, development: boolean) {
         if (!(value.latestDate === null || typeof value.latestDate === 'string') ||
             !Array.isArray(value.records) || !value.records.every(record)) throw new ApiError('invalid');
         return value as RecordsResponse;
-      });
+      }, { token });
     },
-    async exportRecords(from: string, signal: AbortSignal): Promise<Blob> {
+    async exportRecords(token: string, from: string, signal: AbortSignal): Promise<Blob> {
       const url = endpoint('attendance/records/export');
       url.searchParams.set('from', from);
       return request(url, signal, async response => {
@@ -146,17 +217,75 @@ export function createApiClient(apiOrigin: string, development: boolean) {
         const blob = await response.blob();
         if (!blob.size) throw new ApiError('invalid');
         return blob;
-      });
+      }, { token });
     },
-    async logout(signal: AbortSignal): Promise<string> {
-      return request(endpoint('auth/logout'), signal, async response => {
+    async branches(token: string, signal: AbortSignal): Promise<Branch[]> {
+      return request(endpoint('attendance/branches'), signal, async response => {
         const value = await json(response);
-        try { return validateLogoutUrl(value.logoutUrl, development); }
-        catch { throw new ApiError('invalid'); }
-      }, 'POST');
+        const branches = listOf(value.branches, branch);
+        if (!branches) throw new ApiError('invalid');
+        return branches;
+      }, { token });
+    },
+    async createBranch(token: string, input: { id: string; name: string }, signal: AbortSignal): Promise<CreatedBranch> {
+      return request(endpoint('attendance/branches'), signal, async response => {
+        const value = await json(response);
+        if (!branch(value.branch)) throw new ApiError('invalid');
+        if (value.apiToken !== undefined && typeof value.apiToken !== 'string') throw new ApiError('invalid');
+        return { branch: value.branch, apiToken: typeof value.apiToken === 'string' ? value.apiToken : null };
+      }, { method: 'POST', token, body: input });
+    },
+    async deleteBranch(token: string, branchId: string, signal: AbortSignal): Promise<void> {
+      await request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}`), signal,
+        async response => { await json(response); }, { method: 'DELETE', token });
+    },
+    async devices(token: string, branchId: string, signal: AbortSignal): Promise<Device[]> {
+      return request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/devices`), signal, async response => {
+        const value = await json(response);
+        const devices = listOf(value.devices, device);
+        if (!devices) throw new ApiError('invalid');
+        return devices;
+      }, { token });
+    },
+    async createDevice(token: string, branchId: string,
+      input: { id: string; model: string; ipAddress: string }, signal: AbortSignal): Promise<Device> {
+      return request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/devices`), signal, async response => {
+        const value = await json(response);
+        if (!device(value.device)) throw new ApiError('invalid');
+        return value.device;
+      }, { method: 'POST', token, body: input });
+    },
+    async deleteDevice(token: string, branchId: string, deviceId: string, signal: AbortSignal): Promise<void> {
+      await request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/devices/${encodeURIComponent(deviceId)}`),
+        signal, async response => { await json(response); }, { method: 'DELETE', token });
+    },
+    async admins(token: string, signal: AbortSignal): Promise<AdminAccount[]> {
+      return request(endpoint('attendance/admins'), signal, async response => {
+        const value = await json(response);
+        const accounts = listOf(value.admins, adminAccount);
+        if (!accounts) throw new ApiError('invalid');
+        return accounts;
+      }, { token });
+    },
+    async createAdmin(token: string,
+      input: { name: string; phone: string; password: string; branchId?: string }, signal: AbortSignal): Promise<AdminAccount> {
+      return request(endpoint('attendance/admins'), signal, async response => {
+        const value = await json(response);
+        if (!adminAccount(value.admin)) throw new ApiError('invalid');
+        return value.admin;
+      }, { method: 'POST', token, body: input });
+    },
+    async deleteAdmin(token: string, adminId: string, signal: AbortSignal): Promise<void> {
+      await request(endpoint(`attendance/admins/${encodeURIComponent(adminId)}`), signal,
+        async response => { await json(response); }, { method: 'DELETE', token });
+    },
+    async logout(token: string, signal: AbortSignal): Promise<void> {
+      await request(endpoint('auth/logout'), signal, async response => { await json(response); }, { method: 'POST', token });
     },
   };
 }
+
+export type ApiClient = ReturnType<typeof createApiClient>;
 
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError && error.kind === 'timeout') return 'استغرق الاتصال وقتاً أطول من المتوقع. يرجى المحاولة مرة أخرى.';

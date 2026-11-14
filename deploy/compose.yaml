@@ -76,8 +76,8 @@ services:
     volumes:
       - attendance-data:/data
       - type: bind
-        source: ${WINDOWS_SERVICE_DIR:-../Attendance service}
-        target: /windows-service
+        source: ${AGENT_DIR:-../AttendanceAgent}
+        target: /AttendanceAgent
         bind:
           create_host_path: false
     restart: "no"

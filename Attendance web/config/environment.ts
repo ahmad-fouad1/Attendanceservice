@@ -53,16 +53,3 @@ export function readEnvironment(env: Environment, production: boolean, serving =
   }
   return { apiOrigin, host, port: Number(rawPort) };
 }
-
-export function validateLogoutUrl(value: unknown, development: boolean): string {
-  if (typeof value !== 'string') throw new Error('تعذّر إكمال تسجيل الخروج بأمان.');
-  let url: URL;
-  try { url = new URL(value); }
-  catch { throw new Error('تعذّر إكمال تسجيل الخروج بأمان.'); }
-  // عنوان يملكه الخادم الموثوق؛ يسمح بمزوّد الهوية عبر اتصال آمن فقط.
-  if (url.username || url.password ||
-      !(url.protocol === 'https:' || (development && url.protocol === 'http:' && isLoopbackHost(url.hostname)))) {
-    throw new Error('تعذّر إكمال تسجيل الخروج بأمان.');
-  }
-  return url.href;
-}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { validateApiOrigin, readEnvironment, validateLogoutUrl } from '../config/environment.ts';
+import { validateApiOrigin, readEnvironment } from '../config/environment.ts';
 import { defaultExportDate, isDate, localPunch, localToday, punchLabel } from '../src/format.ts';
 import { createApiClient, ApiError } from '../src/api.ts';
 
@@ -12,12 +12,6 @@ test('production refuses insecure and local API configuration', () => {
   assert.throws(() => validateApiOrigin('https://attend-api.alosratraining.online', false));
   assert.throws(() => readEnvironment({ VITE_API_BASE_URL: 'http://localhost:8000' }, false, true));
   assert.equal(readEnvironment({ VITE_API_BASE_URL: 'http://localhost:8000', VITE_DEV_HOST: '127.0.0.1', VITE_DEV_PORT: '5174' }, false, true).port, 5174);
-});
-
-test('logout navigation refuses unsafe protocols', () => {
-  assert.throws(() => validateLogoutUrl('javascript:alert(1)', true));
-  assert.throws(() => validateLogoutUrl('http://example.com', true));
-  assert.throws(() => validateLogoutUrl('http://localhost:4000', false));
 });
 
 test('dates remain device-local and validate real calendar days', () => {
@@ -34,21 +28,86 @@ test('dates remain device-local and validate real calendar days', () => {
   assert.match(punchLabel(9), /^رمز /);
 });
 
-test('API requests include cookies and classify unauthorized responses', async () => {
+test('API client authenticates with bearer tokens and classifies unauthorized responses', async () => {
   const original = globalThis.fetch;
   const requests = [];
+  const admin = { id: 'admin-1', name: 'اختبار', phone: '01000000000', email: null, gender: null, status: 'ACTIVE', branchId: null, createdAt: '2026-11-14T00:00:00.000Z' };
   globalThis.fetch = async (url, options) => {
     requests.push({ url: String(url), options });
-    return new Response(JSON.stringify({ ok: true, user: { id: 'test', name: 'اختبار', role: 'ADMIN', permissions: ['attendance.read'] } }), { headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ ok: true, accessToken: 'token-abc', expiresAt: '2026-11-14T08:00:00.000Z', admin }), { headers: { 'content-type': 'application/json' } });
   };
   try {
-    const client = createApiClient('http://localhost:8000', true);
-    assert.equal((await client.session(new AbortController().signal)).role, 'ADMIN');
-    assert.equal(requests[0].options.credentials, 'include');
-    assert.equal(requests[0].options.cache, 'no-store');
-    assert.equal(new URL(client.loginUrl()).searchParams.get('returnTo'), '/');
+    const client = createApiClient('http://localhost:8000');
+    const signal = new AbortController().signal;
+    const login = await client.login('01000000000', 'secret123', signal);
+    assert.equal(login.accessToken, 'token-abc');
+    assert.equal(login.admin.name, 'اختبار');
+    assert.ok(requests[0].url.endsWith('/api/v1/auth/login'));
+    assert.equal(requests[0].options.method, 'POST');
+    assert.equal(requests[0].options.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(requests[0].options.body), { phone: '01000000000', password: 'secret123' });
+
+    const user = await client.session('token-abc', signal);
+    assert.equal(user.status, 'ACTIVE');
+    assert.ok(requests[1].url.endsWith('/api/v1/auth/session'));
+    assert.equal(requests[1].options.headers.Authorization, 'Bearer token-abc');
+    assert.equal(requests[1].options.credentials, 'include');
+    assert.equal(requests[1].options.cache, 'no-store');
+
+    await client.logout('token-abc', signal);
+    assert.ok(requests[2].url.endsWith('/api/v1/auth/logout'));
+    assert.equal(requests[2].options.method, 'POST');
+    assert.equal(requests[2].options.headers.Authorization, 'Bearer token-abc');
+
     globalThis.fetch = async () => new Response('', { status: 401 });
-    await assert.rejects(client.records(25, new AbortController().signal), error => error instanceof ApiError && error.status === 401);
+    await assert.rejects(client.records('token-abc', 25, signal), error => error instanceof ApiError && error.status === 401);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+test('management API client validates branch, device, and admin payloads', async () => {
+  const original = globalThis.fetch;
+  const requests = [];
+  const branch = { id: 'branch-a', name: 'فرع أ', deviceCount: 1, recordCount: 3 };
+  const device = { branchId: 'branch-a', id: 'K30-01', model: 'ZKTeco K30', ipAddress: '192.168.1.20', isActive: true, recordCount: 0, createdAt: '2026-11-01T00:00:00.000Z' };
+  const account = { id: 'admin-2', name: 'ندى', phone: '01000000002', email: null, gender: 'FEMALE', status: 'ACTIVE', branchId: 'branch-a', branchName: 'فرع أ', self: false, createdAt: '2026-11-14T00:00:00.000Z' };
+  const reply = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, options) => {
+    const path = new URL(String(url)).pathname;
+    requests.push({ path, options });
+    if (options.method === 'DELETE') return reply({ ok: true });
+    if (options.method === 'POST' && path.endsWith('/admins')) return reply({ ok: true, admin: account }, 201);
+    if (options.method === 'POST' && path.endsWith('/branches')) return reply({ ok: true, branch, apiToken: 'a'.repeat(43) }, 201);
+    if (options.method === 'POST' && path.endsWith('/devices')) return reply({ ok: true, device }, 201);
+    if (path.endsWith('/branches')) return reply({ ok: true, branches: [branch] });
+    if (path.endsWith('/devices')) return reply({ ok: true, devices: [device] });
+    return reply({ ok: true, admins: [account] });
+  };
+  try {
+    const client = createApiClient('http://localhost:8000');
+    const signal = new AbortController().signal;
+    assert.deepEqual(await client.branches('token-abc', signal), [branch]);
+    const branchResult = await client.createBranch('token-abc', { id: 'branch-a', name: 'فرع أ' }, signal);
+    assert.deepEqual(branchResult, { branch, apiToken: 'a'.repeat(43) });
+    assert.deepEqual(JSON.parse(requests[1].options.body), { id: 'branch-a', name: 'فرع أ' });
+    assert.equal(requests[1].options.headers.Authorization, 'Bearer token-abc');
+    assert.deepEqual(await client.devices('token-abc', 'branch-a', signal), [device]);
+    await client.deleteDevice('token-abc', 'branch-a', 'K30-01', signal);
+    assert.equal(requests[3].options.method, 'DELETE');
+    assert.ok(requests[3].path.endsWith('/branches/branch-a/devices/K30-01'));
+    assert.deepEqual(await client.admins('token-abc', signal), [account]);
+    const input = { name: 'ندى', phone: '01000000002', password: 'password123', branchId: 'branch-a' };
+    assert.deepEqual(await client.createAdmin('token-abc', input, signal), account);
+    assert.equal(requests[5].options.method, 'POST');
+    assert.equal(requests[5].options.headers.Authorization, 'Bearer token-abc');
+    assert.deepEqual(JSON.parse(requests[5].options.body), input);
+    await client.deleteAdmin('token-abc', 'admin-2', signal);
+    assert.ok(requests[6].path.endsWith('/admins/admin-2'));
+    assert.equal(requests[6].options.method, 'DELETE');
+
+    globalThis.fetch = async () => reply({ ok: false, error: { code: 'BRANCH_HAS_DEVICES', message: 'blocked' } }, 409);
+    await assert.rejects(() => client.deleteBranch('token-abc', 'branch-a', signal),
+      error => error instanceof ApiError && error.status === 409 && error.code === 'BRANCH_HAS_DEVICES');
   } finally {
     globalThis.fetch = original;
   }

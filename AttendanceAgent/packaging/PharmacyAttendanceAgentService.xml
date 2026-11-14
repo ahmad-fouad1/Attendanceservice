@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WinSW 2.12.0 definition. This file must sit next to PharmacyAttendanceAgentService.exe
+  (the renamed WinSW-x64.exe) and share its base name. Branch settings are NOT stored here;
+  they live in %ProgramData%\PharmacyAttendanceAgent\config.json.
+-->
+<service>
+  <id>PharmacyAttendanceAgent</id>
+  <name>Pharmacy Attendance Collection Agent</name>
+  <description>Reads attendance punches from the branch ZKTeco fingerprint device and delivers them to the central attendance API. Never clears device data.</description>
+
+  <executable>%BASE%\AttendanceAgent.exe</executable>
+  <arguments>run</arguments>
+
+  <!-- Graceful stop: WinSW runs "AttendanceAgent.exe stop run", which drops a stop request file;
+       the agent finishes the current step and exits 0. WinSW keeps extending the SCM wait hint
+       until the agent process has exited. -->
+  <stopexecutable>%BASE%\AttendanceAgent.exe</stopexecutable>
+  <stoparguments>stop</stoparguments>
+  <waithint>30 sec</waithint>
+  <sleeptime>1 sec</sleeptime>
+
+  <startmode>Automatic</startmode>
+  <delayedAutoStart/>
+
+  <!-- Least-privilege virtual account; the installer grants it Modify on the data directory
+       and Read/Execute on the program directory. -->
+  <serviceaccount>
+    <domain>NT SERVICE</domain>
+    <user>PharmacyAttendanceAgent</user>
+  </serviceaccount>
+
+  <!-- An exit code other than 0 is treated as a failure, so SCM restarts the service. -->
+  <onfailure action="restart" delay="60 sec"/>
+  <onfailure action="restart" delay="60 sec"/>
+  <onfailure action="restart" delay="5 min"/>
+  <resetfailure>1 day</resetfailure>
+
+  <!-- Captures the wrapper log and the agent's stdout/stderr (for example early crash output).
+       The agent's own structured log is %ProgramData%\PharmacyAttendanceAgent\logs\agent.log. -->
+  <logpath>%ProgramData%\PharmacyAttendanceAgent\logs\service</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>1024</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

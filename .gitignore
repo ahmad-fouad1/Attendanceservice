@@ -1,6 +1,11 @@
 # Secrets and machine-specific configuration
-Attendance service/config.json
-Attendance service/.venv/
+AttendanceAgent/config.json
+AttendanceAgent/.venv/
+AttendanceAgent/.build-venv/
+AttendanceAgent/build/
+AttendanceAgent/dist/
+AttendanceAgent/output/
+AttendanceAgent/packaging/bin/
 __pycache__/
 *.py[cod]
 .env

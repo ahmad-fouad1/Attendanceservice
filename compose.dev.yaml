@@ -1,65 +1,39 @@
 name: attendance-dev
 
 services:
-  training-api:
-    image: company-training-api:oidc-dev
-    env_file: .env.docker.training.development
-    # The original Training API owns the scheduled jobs for this shared local database.
-    command: ["node", "-e", "require('./dist/src/modules/notifications/notifications.cron.js').startNotificationCronJobs = () => {}; require('./dist/src/server.js');"]
-    ports:
-      - "127.0.0.1:${DEV_TRAINING_API_PORT}:${DEV_TRAINING_API_PORT}"
-    volumes:
-      - training-uploads:/app/uploads
-    networks: [training]
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  training-web:
-    image: company-training-web:oidc-dev
-    environment:
-      API_UPSTREAM: "http://training-api:${DEV_TRAINING_API_PORT}"
-    ports:
-      - "127.0.0.1:${DEV_TRAINING_HTTP_PORT}:80"
-    networks: [training]
-    depends_on:
-      training-api:
-        condition: service_healthy
-
   migrate:
     image: attendance-api-jobs:dev
-    env_file: .env.docker.development
+    build:
+      context: ./Attendance API
+      target: migrate
+    env_file: ./Attendance API/.env.docker.development
     volumes:
       - attendance-dev-data:/data
-    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+    command: ["node_modules/.bin/prisma", "db", "push"]
     restart: "no"
 
   gateway:
     image: nginxinc/nginx-unprivileged:1.28-alpine
     environment:
       PORT: "${PORT}"
-      DEV_TRAINING_API_PORT: "${DEV_TRAINING_API_PORT}"
     ports:
       - "127.0.0.1:${PORT}:8080"
     volumes:
-      - ./deploy/nginx/attendance-dev.conf.template:/etc/nginx/templates/default.conf.template:ro
-      - ../Attendance web/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./Attendance API/deploy/nginx/attendance-dev.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./Attendance web/nginx.conf:/etc/nginx/nginx.conf:ro
     read_only: true
     tmpfs:
       - /tmp:mode=1777
       - /etc/nginx/conf.d:uid=101,gid=101,mode=0755
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    networks: [training]
-    depends_on:
-      training-api:
-        condition: service_healthy
 
   api:
     image: attendance-api:dev
-    env_file: .env.docker.development
+    build:
+      context: ./Attendance API
+      target: runtime
+    env_file: ./Attendance API/.env.docker.development
     network_mode: service:gateway
     volumes:
       - attendance-dev-data:/data
@@ -73,15 +47,24 @@ services:
       gateway:
         condition: service_started
 
+  web:
+    image: attendance-web:dev
+    build:
+      context: ./Attendance web
+      target: development
+    env_file: ./Attendance web/.env.development
+    ports:
+      - "127.0.0.1:${VITE_DEV_PORT}:${VITE_DEV_PORT}"
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.VITE_DEV_PORT).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   attendance-dev-data:
     external: true
     name: attendance-dev-data
-  training-uploads:
-    external: true
-    name: company-training_uploads
-
-networks:
-  training:
-    external: true
-    name: company-training_app

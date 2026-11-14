@@ -1,0 +1,323 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { ApiError, errorMessage, isAbortError } from './api.ts';
+import type { ApiClient, Branch, Device } from './api.ts';
+import { formatNumber, formatReceived } from './format.ts';
+import { Icon } from './Icons.tsx';
+
+const identifierPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+type Load = { loading: boolean; loaded: boolean; message: string };
+const initialLoad: Load = { loading: true, loaded: false, message: '' };
+
+type ActionNotice = { text: string; error: boolean } | null;
+
+function unauthorized(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+}
+
+function failureText(error: unknown, messages: Record<string, string>): string {
+  if (error instanceof ApiError && error.code && messages[error.code]) return messages[error.code];
+  if (error instanceof ApiError && error.status === 400) return 'تحقق من القيم المدخلة ثم أعد المحاولة.';
+  return errorMessage(error);
+}
+
+function looksLikeIp(value: string): boolean {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) {
+    return value.split('.').every((part) => Number(part) <= 255);
+  }
+  return /^[0-9a-fA-F:]+$/.test(value) && value.includes(':') && value.length <= 45;
+}
+
+export function BranchesView({ api, token, online, onUnauthorized }: {
+  api: ApiClient;
+  token: string;
+  online: boolean;
+  onUnauthorized: () => void;
+}) {
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [branchLoad, setBranchLoad] = useState<Load>(initialLoad);
+  const [selected, setSelected] = useState('');
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [deviceLoad, setDeviceLoad] = useState<Load>({ loading: false, loaded: false, message: '' });
+  const [branchForm, setBranchForm] = useState({ id: '', name: '' });
+  const [deviceForm, setDeviceForm] = useState({ id: '', model: '', ipAddress: '' });
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<ActionNotice>(null);
+  const [created, setCreated] = useState<{ branch: Branch; token: string | null } | null>(null);
+  const [copyNotice, setCopyNotice] = useState('');
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const refresh = useCallback(() => {
+    if (branchLoad.loading) return;
+    setBranchLoad(previous => ({ ...previous, loading: true, message: '' }));
+    setRevision(value => value + 1);
+  }, [branchLoad.loading]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setBranchLoad(previous => ({ ...previous, loading: true, message: '' }));
+    void api.branches(token, controller.signal).then(rows => {
+      if (controller.signal.aborted) return;
+      setBranches(rows);
+      setBranchLoad({ loading: false, loaded: true, message: '' });
+      setSelected(current => rows.some(branch => branch.id === current) ? current : rows[0]?.id ?? '');
+    }).catch(error => {
+      if (controller.signal.aborted || isAbortError(error)) return;
+      if (unauthorized(error)) { onUnauthorized(); return; }
+      setBranchLoad({ loading: false, loaded: false, message: errorMessage(error) });
+    });
+    return () => controller.abort();
+  }, [api, token, revision, onUnauthorized]);
+
+  useEffect(() => {
+    if (!selected) {
+      setDevices([]);
+      setDeviceLoad({ loading: false, loaded: true, message: '' });
+      return;
+    }
+    const controller = new AbortController();
+    setDevices([]);
+    setDeviceLoad({ loading: true, loaded: false, message: '' });
+    void api.devices(token, selected, controller.signal).then(rows => {
+      if (controller.signal.aborted) return;
+      setDevices(rows);
+      setDeviceLoad({ loading: false, loaded: true, message: '' });
+    }).catch(error => {
+      if (controller.signal.aborted || isAbortError(error)) return;
+      if (unauthorized(error)) { onUnauthorized(); return; }
+      setDeviceLoad({ loading: false, loaded: false, message: errorMessage(error) });
+    });
+    return () => controller.abort();
+  }, [api, token, selected, revision, onUnauthorized]);
+
+  function report(error: unknown, messages: Record<string, string>): void {
+    if (unauthorized(error)) { onUnauthorized(); return; }
+    setNotice({ text: failureText(error, messages), error: true });
+  }
+
+  async function addBranch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !online) return;
+    const id = branchForm.id.trim();
+    const name = branchForm.name.trim();
+    if (!identifierPattern.test(id)) {
+      setNotice({ text: 'معرّف الفرع يجب أن يبدأ بحرف أو رقم ويتكوّن من حروف أو أرقام أو _ أو - (حتى 64 حرفاً).', error: true });
+      return;
+    }
+    if (!name || name.length > 128) {
+      setNotice({ text: 'اسم الفرع مطلوب وبحد أقصى 128 حرفاً.', error: true });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const result = await api.createBranch(token, { id, name }, new AbortController().signal);
+      if (!mounted.current) return;
+      setCreated({ branch: result.branch, token: result.apiToken });
+      setCopyNotice('');
+      setBranchForm({ id: '', name: '' });
+      setSelected(result.branch.id);
+      setRevision(value => value + 1);
+      setNotice({ text: 'تمت إضافة الفرع بنجاح.', error: false });
+    } catch (error) {
+      if (!mounted.current) return;
+      report(error, {
+        BRANCH_EXISTS: 'يوجد فرع بهذا المعرّف بالفعل.',
+        API_TOKEN_IN_USE: 'مفتاح الاتصال المولّد مستخدم بالفعل؛ أعد المحاولة.',
+      });
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function addDevice(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !online || !selected) return;
+    const id = deviceForm.id.trim();
+    const model = deviceForm.model.trim();
+    const ipAddress = deviceForm.ipAddress.trim();
+    if (!identifierPattern.test(id)) {
+      setNotice({ text: 'معرّف الجهاز يجب أن يبدأ بحرف أو رقم ويتكوّن من حروف أو أرقام أو _ أو - (حتى 64 حرفاً).', error: true });
+      return;
+    }
+    if (!model || model.length > 128) {
+      setNotice({ text: 'موديل الجهاز مطلوب وبحد أقصى 128 حرفاً.', error: true });
+      return;
+    }
+    if (!looksLikeIp(ipAddress)) {
+      setNotice({ text: 'أدخل عنوان IP صالحاً (IPv4 أو IPv6).', error: true });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api.createDevice(token, selected, { id, model, ipAddress }, new AbortController().signal);
+      if (!mounted.current) return;
+      setDeviceForm({ id: '', model: '', ipAddress: '' });
+      setRevision(value => value + 1);
+      setNotice({ text: 'تمت إضافة الجهاز بنجاح.', error: false });
+    } catch (error) {
+      if (!mounted.current) return;
+      report(error, {
+        DEVICE_EXISTS: 'يوجد جهاز بهذا المعرّف في الفرع نفسه.',
+        BRANCH_NOT_FOUND: 'لم يعد الفرع موجوداً. حدّث القائمة.',
+      });
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function removeBranch(id: string) {
+    if (busy || !online) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api.deleteBranch(token, id, new AbortController().signal);
+      if (!mounted.current) return;
+      setConfirming(null);
+      if (created?.branch.id === id) setCreated(null);
+      if (selected === id) setSelected('');
+      setRevision(value => value + 1);
+      setNotice({ text: 'تم حذف الفرع.', error: false });
+    } catch (error) {
+      if (!mounted.current) return;
+      setConfirming(null);
+      report(error, {
+        BRANCH_HAS_DEVICES: 'لا يمكن حذف الفرع لاحتوائه على أجهزة. احذف الأجهزة أولاً.',
+        BRANCH_IN_USE: 'الفرع مرتبط بحسابات مديرين.',
+        BRANCH_NOT_FOUND: 'لم يعد الفرع موجوداً. حدّث القائمة.',
+      });
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function removeDevice(id: string) {
+    if (busy || !online || !selected) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api.deleteDevice(token, selected, id, new AbortController().signal);
+      if (!mounted.current) return;
+      setConfirming(null);
+      setRevision(value => value + 1);
+      setNotice({ text: 'تم حذف الجهاز.', error: false });
+    } catch (error) {
+      if (!mounted.current) return;
+      setConfirming(null);
+      report(error, {
+        DEVICE_HAS_RECORDS: 'لا يمكن حذف الجهاز لوجود سجلات حضور مرتبطة به.',
+        DEVICE_NOT_FOUND: 'لم يعد الجهاز موجوداً. حدّث القائمة.',
+      });
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function copyToken() {
+    const value = created?.token;
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyNotice('تم نسخ مفتاح الاتصال.');
+    } catch {
+      setCopyNotice('تعذّر النسخ تلقائياً؛ حدّد النص وانسخه يدوياً.');
+    }
+  }
+
+  const selectedBranch = branches.find(branch => branch.id === selected) ?? null;
+  const formDisabled = busy || !online;
+
+  return <div className="management-stack">
+    <section className="records-panel" aria-labelledby="branches-title">
+      <div className="records-toolbar">
+        <div className="records-heading"><span className="section-mark" aria-hidden="true" /><div><h2 id="branches-title">الفروع</h2><p>أضف فروع الصيدلية واحذف الفروع غير المستخدمة</p></div></div>
+        <div className="records-controls"><button className="button button-outline" type="button" disabled={branchLoad.loading || formDisabled} onClick={refresh}><Icon name="refresh" className={branchLoad.loading ? 'rotating' : ''} />{branchLoad.loading ? 'جارٍ التحديث…' : 'تحديث'}</button></div>
+      </div>
+
+      {branchLoad.message && <div className="notice notice-error list-error" role="alert"><Icon name="warning" /><span>{branchLoad.message}</span><button className="button button-outline" type="button" disabled={formDisabled || branchLoad.loading} onClick={refresh}>إعادة المحاولة</button></div>}
+
+      <form className="management-form" onSubmit={event => void addBranch(event)} aria-busy={busy}>
+        <div className="management-fields">
+          <div className="management-field"><label htmlFor="branch-id">معرّف الفرع</label><input id="branch-id" dir="ltr" value={branchForm.id} maxLength={64} placeholder="branch-main" disabled={formDisabled} onChange={event => setBranchForm({ ...branchForm, id: event.target.value })} /></div>
+          <div className="management-field"><label htmlFor="branch-name">اسم الفرع</label><input id="branch-name" value={branchForm.name} maxLength={128} placeholder="الفرع الرئيسي" disabled={formDisabled} onChange={event => setBranchForm({ ...branchForm, name: event.target.value })} /></div>
+          <button className="button button-primary" type="submit" disabled={formDisabled || !branchForm.id || !branchForm.name}>{busy ? <span className="spinner" /> : <Icon name="branch" />}إضافة فرع</button>
+        </div>
+        <p className="management-hint">يُولَّد مفتاح اتصال جديد للفرع ويُعرض مرة واحدة بعد الإضافة.</p>
+      </form>
+
+      {created && <div className="token-panel" role="status">
+        <div className="token-heading"><Icon name="shield" /><div><strong>مفتاح اتصال {created.branch.name}</strong><p>يُستخدم في إعداد جهاز البصمة. لن يُعرض مرة أخرى بعد مغادرة الصفحة.</p></div></div>
+        {created.token ? <div className="token-value"><code dir="ltr">{created.token}</code><button className="button button-outline" type="button" onClick={() => void copyToken()}><Icon name="copy" />نسخ</button></div> : <p className="management-hint">تم إنشاء الفرع بمفتاح قدّمه مسؤول آخر.</p>}
+        {copyNotice && <p className="token-feedback" role="status">{copyNotice}</p>}
+        <button className="token-dismiss" type="button" onClick={() => { setCreated(null); setCopyNotice(''); }}>إغلاق<Icon name="close" /></button>
+      </div>}
+
+      {notice && <div className={`notice ${notice.error ? 'notice-error' : 'notice-success'} management-notice`} role={notice.error ? 'alert' : 'status'}><Icon name={notice.error ? 'warning' : 'check'} /><span>{notice.text}</span></div>}
+
+      {branchLoad.loading && !branchLoad.loaded ? <div className="empty-state compact" role="status"><span className="spinner" /><p>جارٍ تحميل الفروع…</p></div> : <div className="table-scroll" role="region" aria-label="جدول الفروع" tabIndex={0}>
+        <table className="management-table"><caption className="sr-only">الفروع المسجلة مع عدد الأجهزة والسجلات.</caption>
+          <thead><tr><th scope="col">الفرع</th><th scope="col">المعرّف</th><th scope="col">الأجهزة</th><th scope="col">السجلات</th><th scope="col">إجراء</th></tr></thead>
+          <tbody>{branches.map(branch => <tr key={branch.id}>
+            <td><span className="branch-name">{branch.name}</span></td>
+            <td><bdi className="device-id">{branch.id}</bdi></td>
+            <td>{formatNumber(branch.deviceCount)}</td>
+            <td>{formatNumber(branch.recordCount)}</td>
+            <td className="row-actions">{confirming === `branch:${branch.id}`
+              ? <><button className="button button-danger" type="button" disabled={formDisabled} onClick={() => void removeBranch(branch.id)}>تأكيد الحذف</button><button className="button button-outline" type="button" disabled={busy} onClick={() => setConfirming(null)}>إلغاء</button></>
+              : <button className="button button-outline danger-text" type="button" disabled={formDisabled || branchLoad.loading} onClick={() => setConfirming(`branch:${branch.id}`)}><Icon name="trash" />حذف</button>}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+
+      {!branchLoad.loading && branchLoad.loaded && !branchLoad.message && branches.length === 0 && <div className="empty-state compact"><span className="empty-symbol"><Icon name="branch" /></span><h3>لا توجد فروع بعد</h3><p>أضف الفرع الأول من النموذج أعلاه لبدء تسجيل الأجهزة.</p></div>}
+    </section>
+
+    <section className="records-panel" aria-labelledby="devices-title">
+      <div className="records-toolbar">
+        <div className="records-heading"><span className="section-mark" aria-hidden="true" /><div><h2 id="devices-title">أجهزة البصمة</h2><p>سجّل أجهزة البصمة التابعة لكل فرع</p></div></div>
+        <div className="records-controls"><div className="limit-field"><label htmlFor="branch-select">الفرع</label><select id="branch-select" className="branch-select" value={selected} disabled={formDisabled || branches.length === 0} onChange={event => { setConfirming(null); setNotice(null); setSelected(event.target.value); }}>{branches.length === 0 ? <option value="">لا توجد فروع</option> : branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></div></div>
+      </div>
+
+      {deviceLoad.message && <div className="notice notice-error list-error" role="alert"><Icon name="warning" /><span>{deviceLoad.message}</span><button className="button button-outline" type="button" disabled={formDisabled || deviceLoad.loading} onClick={refresh}>إعادة المحاولة</button></div>}
+
+      <form className="management-form" onSubmit={event => void addDevice(event)} aria-busy={busy}>
+        <div className="management-fields">
+          <div className="management-field"><label htmlFor="device-id">معرّف الجهاز</label><input id="device-id" dir="ltr" value={deviceForm.id} maxLength={64} placeholder="K30-BRANCH-01" disabled={formDisabled || !selected} onChange={event => setDeviceForm({ ...deviceForm, id: event.target.value })} /></div>
+          <div className="management-field"><label htmlFor="device-model">الموديل</label><input id="device-model" value={deviceForm.model} maxLength={128} placeholder="ZKTeco K30" disabled={formDisabled || !selected} onChange={event => setDeviceForm({ ...deviceForm, model: event.target.value })} /></div>
+          <div className="management-field"><label htmlFor="device-ip">عنوان IP</label><input id="device-ip" dir="ltr" value={deviceForm.ipAddress} maxLength={45} placeholder="192.168.1.201" disabled={formDisabled || !selected} onChange={event => setDeviceForm({ ...deviceForm, ipAddress: event.target.value })} /></div>
+          <button className="button button-primary" type="submit" disabled={formDisabled || !selected || !deviceForm.id || !deviceForm.model || !deviceForm.ipAddress}>{busy ? <span className="spinner" /> : <Icon name="devices" />}إضافة جهاز</button>
+        </div>
+        <p className="management-hint">{selectedBranch ? <>سيُسجَّل الجهاز ضمن فرع <bdi>{selectedBranch.name}</bdi>.</> : 'أضف فرعاً أولاً لتتمكن من تسجيل الأجهزة.'}</p>
+      </form>
+
+      {selected && (deviceLoad.loading && !deviceLoad.loaded ? <div className="empty-state compact" role="status"><span className="spinner" /><p>جارٍ تحميل الأجهزة…</p></div> : <div className="table-scroll" role="region" aria-label="جدول أجهزة الفرع" tabIndex={0}>
+        <table className="management-table"><caption className="sr-only">أجهزة البصمة المسجلة في الفرع المحدد.</caption>
+          <thead><tr><th scope="col">المعرّف</th><th scope="col">الموديل</th><th scope="col">عنوان IP</th><th scope="col">الحالة</th><th scope="col">السجلات</th><th scope="col">تاريخ الإضافة</th><th scope="col">إجراء</th></tr></thead>
+          <tbody>{devices.map(device => <tr key={device.id}>
+            <td><bdi className="device-id">{device.id}</bdi></td>
+            <td>{device.model}</td>
+            <td><bdi dir="ltr">{device.ipAddress}</bdi></td>
+            <td><span className={`state-chip ${device.isActive ? 'active' : 'inactive'}`}>{device.isActive ? 'نشط' : 'موقوف'}</span></td>
+            <td>{formatNumber(device.recordCount)}</td>
+            <td><span className="cell-secondary">{formatReceived(device.createdAt)}</span></td>
+            <td className="row-actions">{confirming === `device:${device.id}`
+              ? <><button className="button button-danger" type="button" disabled={formDisabled} onClick={() => void removeDevice(device.id)}>تأكيد الحذف</button><button className="button button-outline" type="button" disabled={busy} onClick={() => setConfirming(null)}>إلغاء</button></>
+              : <button className="button button-outline danger-text" type="button" disabled={formDisabled || deviceLoad.loading} onClick={() => setConfirming(`device:${device.id}`)}><Icon name="trash" />حذف</button>}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>)}
+
+      {selected && !deviceLoad.loading && deviceLoad.loaded && !deviceLoad.message && devices.length === 0 && <div className="empty-state compact"><span className="empty-symbol"><Icon name="devices" /></span><h3>لا توجد أجهزة في هذا الفرع</h3><p>أضف جهاز البصمة الأول من النموذج أعلاه.</p></div>}
+      {!selected && <div className="empty-state compact"><span className="empty-symbol"><Icon name="devices" /></span><h3>اختر فرعاً أو أضف فرعاً جديداً</h3><p>تُدارة الأجهزة ضمن الفرع المحدد.</p></div>}
+    </section>
+  </div>;
+}
