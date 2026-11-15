@@ -47,6 +47,9 @@ async function main(): Promise<void> {
 try {
   await main();
 } catch (error) {
-  console.error(`Admin seeding failed: ${error instanceof SeedError ? error.message : 'unexpected error; check that the database is migrated, available, and writable.'}`);
+  const detail = error instanceof SeedError
+    ? error.message
+    : `${error instanceof Error ? error.message : String(error)} (check that the database is migrated, available, and writable)`;
+  console.error(`Admin seeding failed: ${detail}`);
   process.exitCode = 1;
 }
