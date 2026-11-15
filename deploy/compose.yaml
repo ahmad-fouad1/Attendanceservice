@@ -44,6 +44,8 @@ services:
   frontend:
     build:
       context: ../Attendance web
+      args:
+        VITE_API_BASE_URL: ${API_BASE_URL:?Set API_BASE_URL in .env.production}
     image: attendance-web:local
     environment:
       NGINX_PORT: "8080"

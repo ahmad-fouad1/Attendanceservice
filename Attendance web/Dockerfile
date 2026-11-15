@@ -13,6 +13,9 @@ USER node
 CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
 
 FROM deps AS build
+# Supplied by deploy/compose.yaml from API_BASE_URL; Vite gives process.env precedence over env files.
+ARG VITE_API_BASE_URL
+ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 COPY . .
 RUN npm run build
 

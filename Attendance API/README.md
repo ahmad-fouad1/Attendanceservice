@@ -102,7 +102,7 @@ API_BASE_URL=https://attend-api.alosratraining.online
 
 The application listens on all **container** interfaces, but Compose publishes it only on `127.0.0.1:1010`; this is not a public port. Do not use `HOST=127.0.0.1` inside the container, which would make the published port unreachable.
 
-2. Ensure web `.env.production` contains `VITE_API_BASE_URL=https://attend-api.alosratraining.online`. Rebuild the frontend whenever build-time configuration changes.
+2. The frontend receives its API URL as a build argument: Compose passes `VITE_API_BASE_URL: ${API_BASE_URL}` from `deploy/.env.production` into the web image's build stage. No `Attendance web/.env.production` file is needed on the server; that file is only for local Vite builds. Rebuild the frontend whenever `API_BASE_URL` changes.
 3. From the `deploy/` folder:
 
 ```sh
