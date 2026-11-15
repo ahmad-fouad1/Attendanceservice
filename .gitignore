@@ -26,3 +26,5 @@ generated/
 .vscode/
 .DS_Store
 Thumbs.db
+.github/
+workflows/

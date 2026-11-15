@@ -19,7 +19,7 @@ import agent
 import dpapi
 
 BACKUP_RETENTION = {"daily": 14, "preupdate": 10, "manual": 20, "prerestore": 10}
-_BACKUP_NAME = re.compile(r"^agent-(?P<reason>[a-z]+)-(?P<stamp>\d{8}T\d{6}Z)(?:-\d+)?\.sqlite3$")
+_BACKUP_NAME = re.compile(r"^agent-(?P<reason>[a-z]+)-(?P<stamp>\d{8}T\d{6}Z)(?:-(?P<n>\d+))?\.sqlite3$")
 
 
 class DatabaseError(RuntimeError):
@@ -96,10 +96,19 @@ def backup_database(reason: str) -> Path | None:
         return None
     directory = backup_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    target = _unique(directory / f"agent-{reason}-{_stamp()}.sqlite3")
+    stamp = _stamp()
+    # Never reuse a name freed by pruning, or a newer backup would sort as older.
+    used = [n for s, n in map(_backup_order, list_backups(reason)) if s == stamp]
+    suffix = f"-{max(used) + 1}" if used else ""
+    target = _unique(directory / f"agent-{reason}-{stamp}{suffix}.sqlite3")
     copy_database(agent.DB_PATH, target)
     prune_backups(reason)
     return target
+
+
+def _backup_order(path: Path) -> tuple[str, int]:
+    match = _BACKUP_NAME.match(path.name)
+    return match["stamp"], int(match["n"] or 0)
 
 
 def list_backups(reason: str | None = None) -> list[Path]:
@@ -111,7 +120,7 @@ def list_backups(reason: str | None = None) -> list[Path]:
         match = _BACKUP_NAME.match(path.name)
         if match and (reason is None or match["reason"] == reason):
             found.append(path)
-    return sorted(found, key=lambda p: (_BACKUP_NAME.match(p.name)["stamp"], p.name))
+    return sorted(found, key=_backup_order)
 
 
 def prune_backups(reason: str) -> None:
