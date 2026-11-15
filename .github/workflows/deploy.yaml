@@ -6,6 +6,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: attendance-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-24.04
@@ -17,18 +21,39 @@ jobs:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           password: ${{ secrets.SSH_PASSWORD }}
-          script: |
-            set -e
 
-            cd ~/Attendanceservice
+          script: |
+            set -eu
+
+            echo "Entering project directory..."
+            cd "$HOME/Attendanceservice"
+
+            echo "Checking production environment file..."
+            if [ ! -f .env.production ]; then
+              echo "ERROR: .env.production not found!"
+              exit 1
+            fi
 
             echo "Pulling latest code..."
             git fetch origin main
             git reset --hard origin/main
 
+            echo "Validating Docker Compose configuration..."
+            docker compose \
+              --env-file .env.production \
+              -f deploy/compose.yaml \
+              config --quiet
+
             echo "Rebuilding and restarting containers..."
-            docker compose -f deploy/compose.yaml up -d --build
+            docker compose \
+              --env-file .env.production \
+              -f deploy/compose.yaml \
+              up -d --build
 
-            echo "Deployment completed!"
+            echo "Checking container status..."
+            docker compose \
+              --env-file .env.production \
+              -f deploy/compose.yaml \
+              ps
 
-            docker compose -f deploy/compose.yaml ps
+            echo "Deployment completed successfully!"

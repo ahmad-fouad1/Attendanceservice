@@ -22,6 +22,10 @@ generated/
 *.db-wal
 *.db-shm
 
+.env
+.env.*
+!.env.example
+
 # Editor/OS noise
 .vscode/
 .DS_Store
