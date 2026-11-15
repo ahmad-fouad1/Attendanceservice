@@ -167,8 +167,8 @@ Back up SQLite consistently while the API is stopped, including any WAL state, o
 | `POST /api/v1/auth/login` | Public; phone + password | Bearer access token, expiry and administrator profile |
 | `GET /api/v1/auth/session` | Administrator bearer token | Current administrator profile |
 | `POST /api/v1/auth/logout` | Administrator bearer token | Revokes the current session |
-| `GET /api/v1/attendance/records?limit=50` | Administrator bearer token | Latest records, latest local record date |
-| `GET /api/v1/attendance/records/export?from=2026-11-01` | Administrator bearer token | Streamed UTF-8 BOM CSV, inclusive local calendar date |
+| `GET /api/v1/attendance/records?limit=50` | Administrator bearer token | Latest records and latest local date, both scoped to the optional filters |
+| `GET /api/v1/attendance/records/export` | Administrator bearer token | Streamed UTF-8 BOM CSV of every record matching the optional filters |
 | `GET /api/v1/attendance/branches` | Administrator bearer token | Branches with device and record counts |
 | `POST /api/v1/attendance/branches` | Administrator + exact Origin | Creates a branch; returns the API token once unless one is supplied |
 | `DELETE /api/v1/attendance/branches/:branchId` | Administrator + exact Origin | Deletes an empty branch with no admin/device references |
@@ -185,12 +185,13 @@ Branch and device ids are 1-64 characters from `A-Z a-z 0-9 _ -`, starting with 
 
 Administrator creation requires a name, an 11-digit phone number starting with `0`, and an 8-128 character password; email, gender and branch are optional and branch assignment requires an existing branch. New accounts are ACTIVE immediately, so no approval step exists. Passwords are hashed with scrypt and never returned; a duplicate phone or email gives 409 and an unknown branch gives 404. Deletion refuses the signed-in account with 409 and removes the deleted account's sessions.
 
-Record limits are integers from 1 to 500. Export requires a real calendar date in `YYYY-MM-DD` format; dates are compared to stored device-local dates, not the browser or server timezone. No records gives 404. CSV values are quoted/escaped and spreadsheet-formula inputs neutralized. Authentication/data responses are not cached.
+Record limits are integers from 1 to 500. `from`, `branchId` and `employeeId` are optional on both record endpoints, combine with AND, and unknown or duplicated query parameters are rejected. `from` is a real calendar date in `YYYY-MM-DD` format compared to stored device-local dates, not the browser or server timezone; `branchId` follows the branch identifier format; `employeeId` is an exact match on a trimmed 1-128 character string without control characters. `latestDate` is the maximum local date among the filtered records. Export ignores `limit`, streams every matching record, and names the file `attendance-<from|all>-<branchId>-<employeeId>.csv` using identifier-safe characters only. No matching records gives 404 on export and an empty list on the table. CSV values are quoted/escaped and spreadsheet-formula inputs neutralized. Authentication/data responses are not cached.
 
 ## Verification checklist
 
 - Sign-in with a correct password, a wrong password, an unknown phone and a non-ACTIVE account; logout; an expired or revoked token.
 - List 25/50/100, empty database, refresh, invalid dates/limits, CSV from selected date and a date with no records.
+- Filter the table and the CSV by date, branch and employee id separately and combined; an unknown branch or employee gives an empty table and a 404 export; clearing the filters restores every record.
 - Ingestion bearer auth, duplicate ACKs and health probes unchanged.
 - A request from a foreign `Origin` and a disallowed CORS preflight are denied.
 - Production frontend build rejects local/insecure API URL.

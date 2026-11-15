@@ -8,7 +8,7 @@ import Database from 'better-sqlite3';
 import { loadConfig, validateServiceUrl } from '../dist/src/config.js';
 import { humanBoundary } from '../dist/src/human-boundary.js';
 import { createAuthRouter } from '../dist/src/routes/auth.routes.js';
-import { createRecordsRouter, csvCell, parseFrom, parseLimit, strictQuery } from '../dist/src/routes/records.routes.js';
+import { createRecordsRouter, csvCell, parseFilters, parseFrom, parseLimit, strictQuery } from '../dist/src/routes/records.routes.js';
 import { createBranchesRouter } from '../dist/src/routes/branches.routes.js';
 import { createAdminsRouter } from '../dist/src/routes/admins.routes.js';
 import { adminView, authenticateAdmin, createAdminSession, hashId, randomId } from '../dist/src/services/admin-auth.service.js';
@@ -486,6 +486,24 @@ test('queries reject duplicates, unknown parameters, non-integer limits, and rol
   for (const value of [null, '2023-02-29', '2024-02-30', '2024-13-01', '0000-01-01', '2024-1-01']) assert.throws(() => parseFrom(value), status(400));
 });
 
+test('record filters are optional and validate identifiers, free text, and dates independently', () => {
+  const filters = (query) => parseFilters(new URLSearchParams(query));
+  assert.deepEqual(filters(''), { from: null, branchId: null, employeeId: null });
+  assert.deepEqual(filters('from=2024-02-29&branchId=BRANCH-01&employeeId=1024'),
+    { from: '2024-02-29', branchId: 'BRANCH-01', employeeId: '1024' });
+  assert.deepEqual(filters('branchId=a_b-9'), { from: null, branchId: 'a_b-9', employeeId: null });
+  assert.deepEqual(filters('employeeId=موظف ١٠'), { from: null, branchId: null, employeeId: 'موظف ١٠' });
+  for (const value of ['', '-lead', '_lead', 'a'.repeat(65), 'br anch', 'فرع', 'a/b', 'a.b']) {
+    assert.throws(() => filters(`branchId=${encodeURIComponent(value)}`), status(400));
+  }
+  for (const value of ['', '   ', ' 1024', '1024 ', 'a'.repeat(129),
+    `10${String.fromCharCode(0)}24`, `10${String.fromCharCode(9)}24`, `10${String.fromCharCode(127)}24`]) {
+    assert.throws(() => filters(`employeeId=${encodeURIComponent(value)}`), status(400));
+  }
+  assert.throws(() => filters('from=2023-02-29'), status(400));
+  assert.throws(() => filters('from=2024-02-29&branchId='), status(400));
+});
+
 test('CSV neutralizes formulas after whitespace and escapes quotes, commas, CR, and LF', () => {
   for (const value of ['=1+1', '+1', '-1', '@SUM(A1)', '\tformula', '\rformula', '   =1', ' \t=1', '\n =1']) {
     assert.ok(csvCell(value).replace(/^"/, '').startsWith("'"));
@@ -508,21 +526,102 @@ test('records produce exact DTO and global latest local date with stable UTC/key
   assert.deepEqual(Object.keys(res.body.records[0]).sort(), ['recordKey', 'employeeId', 'branchId', 'branchName', 'deviceId', 'occurredAtLocal', 'timeZone', 'status', 'punch', 'receivedAtUtc'].sort());
 });
 
+test('records apply each filter alone or combined to both rows and latestDate', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const seen = [];
+  f.db.attendanceRecord.findMany = async (query) => { seen.push(query); return [stored(1)]; };
+  f.db.attendanceRecord.aggregate = async (query) => { seen.push(query); return { _max: { occurredAtLocal: '2024-03-02T00:00:00' } }; };
+  const get = (query) => invoke(f.records, 'GET', '/records', request(`/api/v1/attendance/records${query}`, headers));
+
+  await get('?limit=25');
+  assert.deepEqual(seen[0].where, {}); assert.equal(seen[0].take, 25); assert.deepEqual(seen[1].where, {});
+
+  seen.length = 0;
+  const combined = await get('?from=2024-02-29&branchId=BRANCH-01&employeeId=1024');
+  const where = { occurredAtLocal: { gte: '2024-02-29' }, branchId: 'BRANCH-01', employeeId: '1024' };
+  assert.deepEqual(seen[0].where, where); assert.deepEqual(seen[1].where, where);
+  assert.equal(combined.body.latestDate, '2024-03-02');
+
+  for (const [query, expected] of [
+    ['?from=2024-02-29', { occurredAtLocal: { gte: '2024-02-29' } }],
+    ['?branchId=BRANCH-02', { branchId: 'BRANCH-02' }],
+    ['?employeeId=1024', { employeeId: '1024' }],
+  ]) {
+    seen.length = 0;
+    await get(query);
+    assert.deepEqual(seen[0].where, expected); assert.deepEqual(seen[1].where, expected);
+  }
+
+  f.db.attendanceRecord.findMany = async () => [];
+  f.db.attendanceRecord.aggregate = async () => ({ _max: { occurredAtLocal: null } });
+  assert.deepEqual((await get('?branchId=MISSING')).body, { ok: true, latestDate: null, records: [] });
+
+  for (const query of ['?branch=1', '?branchId=a&branchId=b', '?employeeId=', '?from=2024-02-30']) {
+    await assert.rejects(() => get(query), status(400));
+  }
+});
+
+test('export treats from as optional, combines filters, and sanitizes the download filename', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const bom = String.fromCharCode(0xfeff);
+  const seen = [];
+  f.db.attendanceRecord.findMany = async (query) => { seen.push(query); return [stored(1)]; };
+  const exportCsv = async (query, response = new MockResponse()) => {
+    await invoke(f.records, 'GET', '/records/export', request(`/api/v1/attendance/records/export${query}`, headers), response);
+    return response;
+  };
+
+  const all = await exportCsv('');
+  assert.equal(seen[0].where.occurredAtLocal, undefined);
+  assert.equal(seen[0].where.branchId, undefined);
+  assert.ok(seen[0].where.receivedAtUtc.lte instanceof Date);
+  assert.equal(all.headers['content-type'], 'text/csv; charset=utf-8');
+  assert.equal(all.headers['content-disposition'], 'attachment; filename="attendance-all.csv"');
+  const csv = all.chunks.join('');
+  assert.ok(csv.startsWith(bom));
+  assert.equal(csv.split('\r\n')[0], bom + ['مفتاح السجل', 'رقم الموظف', 'رقم الفرع', 'اسم الفرع', 'الجهاز',
+    'التاريخ والوقت المحلي', 'المنطقة الزمنية', 'البصمة', 'الحالة', 'وقت الاستلام UTC'].join(','));
+  assert.equal(csv.split('\r\n').length, 3);
+  assert.equal(all.writableEnded, true);
+
+  seen.length = 0;
+  const filtered = await exportCsv('?from=2024-02-29&branchId=BRANCH-01&employeeId=1024');
+  assert.equal(seen[0].where.occurredAtLocal.gte, '2024-02-29');
+  assert.equal(seen[0].where.branchId, 'BRANCH-01');
+  assert.equal(seen[0].where.employeeId, '1024');
+  assert.ok(seen[0].where.receivedAtUtc.lte instanceof Date);
+  assert.equal(filtered.headers['content-disposition'], 'attachment; filename="attendance-2024-02-29-BRANCH-01-1024.csv"');
+
+  const arabic = await exportCsv(`?employeeId=${encodeURIComponent('موظف/1024')}`);
+  assert.equal(arabic.headers['content-disposition'], 'attachment; filename="attendance-all-1024.csv"');
+  const long = await exportCsv(`?employeeId=${'a'.repeat(128)}`);
+  assert.equal(long.headers['content-disposition'], `attachment; filename="attendance-all-${'a'.repeat(64)}.csv"`);
+
+  f.db.attendanceRecord.findMany = async () => [];
+  await assert.rejects(() => exportCsv('?branchId=MISSING'), (error) => error.status === 404 && error.code === 'NO_RECORDS');
+  await assert.rejects(() => exportCsv('?limit=10'), status(400));
+});
+
 test('CSV streams 1000-row keyset batches and handles backpressure/disconnect', async () => {
   const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin); let batches = 0;
   f.db.attendanceRecord.findMany = async (query) => {
     assert.equal(query.take, 1000); batches++;
-    if (batches === 1) { assert.equal(query.where.occurredAtLocal.gte, '2024-02-29'); return Array.from({ length: 1000 }, (_, index) => stored(2000 - index)); }
+    if (batches === 1) {
+      assert.equal(query.where.occurredAtLocal.gte, '2024-02-29');
+      assert.equal(query.where.branchId, 'BRANCH-01'); assert.equal(query.where.employeeId, '1024');
+      return Array.from({ length: 1000 }, (_, index) => stored(2000 - index));
+    }
+    assert.equal(query.where.AND[0].branchId, 'BRANCH-01'); assert.equal(query.where.AND[0].employeeId, '1024');
     assert.equal(query.where.AND[1].OR[1].recordKey.lt, stored(1001).recordKey);
     return [stored(1000)];
   };
   const response = new MockResponse(); response.backpressure = true;
-  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-02-29', headers), response);
+  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-02-29&branchId=BRANCH-01&employeeId=1024', headers), response);
   assert.equal(batches, 2); assert.equal(response.writableEnded, true);
-  const csv = response.chunks.join(''); assert.ok(csv.startsWith('\uFEFF')); assert.ok(csv.includes("'=FORMULA"));
+  const csv = response.chunks.join(''); assert.ok(csv.startsWith(String.fromCharCode(0xfeff))); assert.ok(csv.includes("'=FORMULA"));
   assert.equal(csv.split('\r\n').length, 1003); assert.equal(response.listenerCount('drain'), 0);
   batches = 0; const disconnected = new MockResponse(); disconnected.disconnectOnWrite = true;
-  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-02-29', headers), disconnected);
+  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export?from=2024-02-29&branchId=BRANCH-01&employeeId=1024', headers), disconnected);
   assert.equal(batches, 1); assert.equal(disconnected.listenerCount('drain'), 0);
 });
 

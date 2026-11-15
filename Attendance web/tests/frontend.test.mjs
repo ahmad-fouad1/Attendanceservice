@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateApiOrigin, readEnvironment } from '../config/environment.ts';
 import { defaultExportDate, isDate, localPunch, localToday, punchLabel } from '../src/format.ts';
-import { createApiClient, ApiError } from '../src/api.ts';
+import { createApiClient, emptyFilters, ApiError } from '../src/api.ts';
 
 test('production refuses insecure and local API configuration', () => {
   for (const origin of ['http://example.com', 'https://localhost', 'https://127.0.0.1', 'https://[::1]', 'https://10.0.0.1', 'https://172.16.0.1', 'https://192.168.1.1', 'https://user:secret@example.com', 'https://example.com/api', 'https://api.local', 'https://api.internal', 'https://api.test', 'https://api', 'https://198.51.100.1', 'https://203.0.113.1', 'https://[2001:db8::1]', 'https://[fc00::1]']) {
@@ -60,7 +60,7 @@ test('API client authenticates with bearer tokens and classifies unauthorized re
     assert.equal(requests[2].options.headers.Authorization, 'Bearer token-abc');
 
     globalThis.fetch = async () => new Response('', { status: 401 });
-    await assert.rejects(client.records('token-abc', 25, signal), error => error instanceof ApiError && error.status === 401);
+    await assert.rejects(client.records('token-abc', 25, emptyFilters, signal), error => error instanceof ApiError && error.status === 401);
   } finally {
     globalThis.fetch = original;
   }
@@ -108,6 +108,43 @@ test('management API client validates branch, device, and admin payloads', async
     globalThis.fetch = async () => reply({ ok: false, error: { code: 'BRANCH_HAS_DEVICES', message: 'blocked' } }, 409);
     await assert.rejects(() => client.deleteBranch('token-abc', 'branch-a', signal),
       error => error instanceof ApiError && error.status === 409 && error.code === 'BRANCH_HAS_DEVICES');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('records and export send only the applied filters, trimmed and never blank', async () => {
+  const original = globalThis.fetch;
+  const requests = [];
+  const record = { recordKey: 'k'.repeat(64), employeeId: '1024', branchId: 'BRANCH-01', branchName: 'الفرع', deviceId: 'K30-BRANCH-01',
+    occurredAtLocal: '2026-11-15T08:00:00', timeZone: 'UTC', status: 0, punch: 0, receivedAtUtc: '2026-11-15T08:00:01.000Z' };
+  globalThis.fetch = async (url) => {
+    requests.push(new URL(String(url)));
+    if (String(url).includes('/export')) return new Response('a,b\r\n1,2\r\n', { headers: { 'content-type': 'text/csv; charset=utf-8' } });
+    return new Response(JSON.stringify({ ok: true, latestDate: '2026-11-15', records: [record] }), { headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const client = createApiClient('http://localhost:8000');
+    const signal = new AbortController().signal;
+
+    assert.equal((await client.records('token-abc', 50, emptyFilters, signal)).latestDate, '2026-11-15');
+    assert.equal(requests[0].pathname, '/api/v1/attendance/records');
+    assert.equal(requests[0].search, '?limit=50');
+
+    await client.records('token-abc', 25, { from: '2026-11-01', branchId: 'BRANCH-01', employeeId: ' 1024 ' }, signal);
+    assert.equal(requests[1].searchParams.get('limit'), '25');
+    assert.equal(requests[1].searchParams.get('from'), '2026-11-01');
+    assert.equal(requests[1].searchParams.get('branchId'), 'BRANCH-01');
+    assert.equal(requests[1].searchParams.get('employeeId'), '1024');
+
+    await client.exportRecords('token-abc', { from: '', branchId: 'BRANCH-01', employeeId: '   ' }, signal);
+    assert.equal(requests[2].pathname, '/api/v1/attendance/records/export');
+    assert.equal(requests[2].search, '?branchId=BRANCH-01');
+
+    await client.exportRecords('token-abc', emptyFilters, signal);
+    assert.equal(requests[3].search, '');
+
+    await assert.rejects(client.records('token-abc', 10, emptyFilters, signal), error => error instanceof ApiError && error.kind === 'invalid');
   } finally {
     globalThis.fetch = original;
   }

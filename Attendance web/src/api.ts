@@ -30,6 +30,15 @@ export type RecordsResponse = {
   records: AttendanceRecord[];
 };
 
+// Empty strings mean "no filter"; the client omits them because the API rejects blank values.
+export type RecordFilters = {
+  from: string;
+  branchId: string;
+  employeeId: string;
+};
+
+export const emptyFilters: RecordFilters = { from: '', branchId: '', employeeId: '' };
+
 export type Branch = {
   id: string;
   name: string;
@@ -118,6 +127,13 @@ function listOf<T>(value: unknown, guard: (item: unknown) => item is T): T[] | n
   return Array.isArray(value) && value.every(guard) ? value : null;
 }
 
+function applyFilters(url: URL, filters: RecordFilters): void {
+  for (const key of ['from', 'branchId', 'employeeId'] as const) {
+    const value = filters[key].trim();
+    if (value) url.searchParams.set(key, value);
+  }
+}
+
 export function createApiClient(apiOrigin: string) {
   function endpoint(path: string): URL {
     return new URL(`/api/v1/${path}`, apiOrigin);
@@ -196,10 +212,11 @@ export function createApiClient(apiOrigin: string) {
         return value.admin;
       }, { token });
     },
-    async records(token: string, limit: number, signal: AbortSignal): Promise<RecordsResponse> {
+    async records(token: string, limit: number, filters: RecordFilters, signal: AbortSignal): Promise<RecordsResponse> {
       if (![25, 50, 100].includes(limit)) throw new ApiError('invalid');
       const url = endpoint('attendance/records');
       url.searchParams.set('limit', String(limit));
+      applyFilters(url, filters);
       return request(url, signal, async response => {
         const value = await json(response);
         if (!(value.latestDate === null || typeof value.latestDate === 'string') ||
@@ -207,9 +224,9 @@ export function createApiClient(apiOrigin: string) {
         return value as RecordsResponse;
       }, { token });
     },
-    async exportRecords(token: string, from: string, signal: AbortSignal): Promise<Blob> {
+    async exportRecords(token: string, filters: RecordFilters, signal: AbortSignal): Promise<Blob> {
       const url = endpoint('attendance/records/export');
-      url.searchParams.set('from', from);
+      applyFilters(url, filters);
       return request(url, signal, async response => {
         const type = response.headers.get('content-type')?.toLowerCase() ?? '';
         if (!type.startsWith('text/csv') && !type.startsWith('application/octet-stream') &&

@@ -61,6 +61,59 @@ export function parseFrom(value: string | null): string {
   return value;
 }
 
+export interface RecordFilters {
+  from: string | null;
+  branchId: string | null;
+  employeeId: string | null;
+}
+
+const identifierPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+
+function filterIdentifier(value: string, label: string): string {
+  if (!identifierPattern.test(value)) {
+    throw new RequestError(400, 'INVALID_PAYLOAD', `${label} must be 1-64 characters from A-Z, a-z, 0-9, "_" or "-", starting with a letter or digit.`);
+  }
+  return value;
+}
+
+function hasControlCharacter(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code < 32 || code === 127;
+  });
+}
+
+function filterText(value: string, label: string): string {
+  if (!value.trim() || value !== value.trim() || value.length > 128 || hasControlCharacter(value)) {
+    throw new RequestError(400, 'INVALID_PAYLOAD', `${label} must be a nonempty trimmed string of at most 128 characters without control characters.`);
+  }
+  return value;
+}
+
+export function parseFilters(query: URLSearchParams): RecordFilters {
+  const from = query.get('from');
+  const branchId = query.get('branchId');
+  const employeeId = query.get('employeeId');
+  return {
+    from: from === null ? null : parseFrom(from),
+    branchId: branchId === null ? null : filterIdentifier(branchId, 'branchId'),
+    employeeId: employeeId === null ? null : filterText(employeeId, 'employeeId'),
+  };
+}
+
+function filterWhere(filters: RecordFilters): Prisma.AttendanceRecordWhereInput {
+  return {
+    ...(filters.from === null ? {} : { occurredAtLocal: { gte: filters.from } }),
+    ...(filters.branchId === null ? {} : { branchId: filters.branchId }),
+    ...(filters.employeeId === null ? {} : { employeeId: filters.employeeId }),
+  };
+}
+
+// Content-Disposition is a latin1 header, so only identifier-safe characters survive.
+function filenamePart(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 64);
+}
+
 export function csvCell(value: string | number): string {
   let text = String(value);
   // Neutralize formulas even after whitespace, and leading tabs/CR used by spreadsheet importers.
@@ -92,11 +145,12 @@ const orderBy = [{ occurredAtUtc: 'desc' }, { recordKey: 'desc' }] satisfies Pri
 export function createRecordsRouter({ db }: { db: PrismaClient }): express.Router {
   const router = express.Router();
   router.get('/records', authenticateAdmin(db), async (req, res) => {
-    const query = strictQuery(req.originalUrl, ['limit']);
+    const query = strictQuery(req.originalUrl, ['limit', 'from', 'branchId', 'employeeId']);
     const limit = parseLimit(query.get('limit'));
+    const where = filterWhere(parseFilters(query));
     const [records, latest] = await Promise.all([
-      db.attendanceRecord.findMany({ select: recordSelect, orderBy, take: limit }),
-      db.attendanceRecord.aggregate({ _max: { occurredAtLocal: true } }),
+      db.attendanceRecord.findMany({ where, select: recordSelect, orderBy, take: limit }),
+      db.attendanceRecord.aggregate({ where, _max: { occurredAtLocal: true } }),
     ]);
     const response: RecordsResponse = {
       ok: true, latestDate: latest._max.occurredAtLocal?.slice(0, 10) ?? null, records: records.map(view),
@@ -105,16 +159,18 @@ export function createRecordsRouter({ db }: { db: PrismaClient }): express.Route
   });
 
   router.get('/records/export', authenticateAdmin(db), async (req, res) => {
-    const query = strictQuery(req.originalUrl, ['from']);
-    const from = parseFrom(query.get('from'));
+    const query = strictQuery(req.originalUrl, ['from', 'branchId', 'employeeId']);
+    const filters = parseFilters(query);
     // Immutable rows plus an ingestion-time cutoff exclude records arriving during this export.
-    const base: Prisma.AttendanceRecordWhereInput = { occurredAtLocal: { gte: from }, receivedAtUtc: { lte: new Date() } };
+    const base: Prisma.AttendanceRecordWhereInput = { ...filterWhere(filters), receivedAtUtc: { lte: new Date() } };
     let batch = await db.attendanceRecord.findMany({ where: base, select: recordSelect, orderBy, take: 1000 });
-    if (batch.length === 0) throw new RequestError(404, 'NO_RECORDS', 'No attendance records match this date range.');
+    if (batch.length === 0) throw new RequestError(404, 'NO_RECORDS', 'No attendance records match these filters.');
     if (res.destroyed) return;
+    const name = ['attendance', filters.from ?? 'all', filters.branchId, filters.employeeId]
+      .map((part) => (part === null ? '' : filenamePart(part))).filter(Boolean).join('-');
     res.status(200);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="attendance-${from}.csv"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${name}.csv"`);
     const headers = ['مفتاح السجل', 'رقم الموظف', 'رقم الفرع', 'اسم الفرع', 'الجهاز', 'التاريخ والوقت المحلي', 'المنطقة الزمنية', 'البصمة', 'الحالة', 'وقت الاستلام UTC'];
     if (!await writeChunk(res, `\uFEFF${headers.map(csvCell).join(',')}\r\n`)) return;
     while (batch.length) {

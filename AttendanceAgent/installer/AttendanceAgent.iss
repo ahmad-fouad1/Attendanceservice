@@ -676,17 +676,31 @@ begin
   Log('FAILED: ' + Msg);
 end;
 
-function SecureDirectories: Boolean;
+{ SYSTEM and Administrators full control, nobody else. Runs before the configuration is
+  written so the token never lands in a world-readable folder. }
+function SecureDataDirectory: Boolean;
 var
   Output: String;
   Code: Integer;
 begin
-  { Data: SYSTEM and Administrators full control, the service Modify, nobody else. }
-  Code := RunCapture(SysTool('icacls.exe'), '"' + DataDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*{#ServiceSid}:(OI)(CI)M" /Q', Output);
+  Code := RunCapture(SysTool('icacls.exe'), '"' + DataDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /Q', Output);
+  Result := Code = 0;
+  if not Result then
+    Fail('Could not restrict access to ' + DataDir + ':' + #13#10 + Shorten(Output, 800));
+end;
+
+{ Windows materializes a service SID only once the service is registered, so this must run
+  after RegisterService; icacls fails with 1332 (no mapping) before that. }
+function GrantServiceAccess: Boolean;
+var
+  Output: String;
+  Code: Integer;
+begin
+  Code := RunCapture(SysTool('icacls.exe'), '"' + DataDir + '" /grant "*{#ServiceSid}:(OI)(CI)M" /Q', Output);
   Result := Code = 0;
   if not Result then
   begin
-    Fail('Could not restrict access to ' + DataDir + ':' + #13#10 + Shorten(Output, 800));
+    Fail('Could not grant the service access to ' + DataDir + ':' + #13#10 + Shorten(Output, 800));
     Exit;
   end;
   Code := RunCapture(SysTool('icacls.exe'), '"' + ExpandConstant('{app}') + '" /grant "*{#ServiceSid}:(OI)(CI)RX" /Q', Output);
@@ -839,10 +853,11 @@ end;
 
 procedure PostInstall;
 begin
-  if not SecureDirectories then Exit;
+  if not SecureDataDirectory then Exit;
   if not ApplyConfiguration then Exit;
   RunDiagnostics;
   if not RegisterService then Exit;
+  if not GrantServiceAccess then Exit;
   StartAndVerify;
 end;
 

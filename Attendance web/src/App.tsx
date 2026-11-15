@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ApiError, createApiClient, errorMessage, isAbortError } from './api.ts';
-import type { AdminUser, AttendanceRecord } from './api.ts';
+import { ApiError, createApiClient, emptyFilters, errorMessage, isAbortError } from './api.ts';
+import type { AdminUser, AttendanceRecord, Branch, RecordFilters } from './api.ts';
 import { defaultExportDate, formatDate, formatNumber, formatReceived, isDate, localPunch, localToday, punchLabel } from './format.ts';
 import { Icon } from './Icons.tsx';
 import { SignIn } from './SignIn.tsx';
@@ -56,7 +56,11 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
   const [revision, setRevision] = useState(0);
   const [list, setList] = useState<ListState>({ records: [], latestDate: null, loading: true, loaded: false, message: '' });
   const [today, setToday] = useState(() => localToday());
-  const [from, setFrom] = useState('');
+  const [draft, setDraft] = useState<RecordFilters>(emptyFilters);
+  const [applied, setApplied] = useState<RecordFilters>(emptyFilters);
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [branchLoad, setBranchLoad] = useState({ loading: false, loaded: false, message: '' });
+  const [branchRevision, setBranchRevision] = useState(0);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportNotice, setExportNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [logoutBusy, setLogoutBusy] = useState(false);
@@ -135,12 +139,16 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
     listController.current = controller;
     listLock.current = true;
     setList(previous => ({ ...previous, loading: true, message: '' }));
-    void api.records(token, limit, controller.signal).then(result => {
+    void api.records(token, limit, applied, controller.signal).then(result => {
       if (!mounted.current || controller.signal.aborted) return;
       setList({ records: result.records, latestDate: result.latestDate, loading: false, loaded: true, message: '' });
       if (!dateInitialized.current) {
         dateInitialized.current = true;
-        if (!dateTouched.current) setFrom(defaultExportDate(result.latestDate, localToday()));
+        const initial = dateTouched.current ? '' : defaultExportDate(result.latestDate, localToday());
+        if (initial) {
+          setDraft(current => ({ ...current, from: initial }));
+          setApplied(current => ({ ...current, from: initial }));
+        }
       }
     }).catch(error => {
       if (!mounted.current || controller.signal.aborted || isAbortError(error)) return;
@@ -149,7 +157,24 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
       if (!controller.signal.aborted) listLock.current = false;
     });
     return () => { controller.abort(); if (listController.current === controller) listController.current = null; };
-  }, [api, authorized, limit, revision, accessError]);
+  }, [api, authorized, limit, revision, applied, accessError]);
+
+  useEffect(() => {
+    if (!authorized || view !== 'records') return;
+    const token = tokenRef.current;
+    if (!token) return;
+    const controller = new AbortController();
+    setBranchLoad(previous => ({ ...previous, loading: true, message: '' }));
+    void api.branches(token, controller.signal).then(rows => {
+      if (!mounted.current || controller.signal.aborted) return;
+      setBranches(rows);
+      setBranchLoad({ loading: false, loaded: true, message: '' });
+    }).catch(error => {
+      if (!mounted.current || controller.signal.aborted || isAbortError(error)) return;
+      if (!accessError(error)) setBranchLoad(previous => ({ ...previous, loading: false, message: errorMessage(error) }));
+    });
+    return () => controller.abort();
+  }, [api, authorized, view, branchRevision, accessError]);
 
   function refresh() {
     if (listLock.current || !online || logoutLock.current) return;
@@ -166,26 +191,54 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
     setLimit(value);
   }
 
-  const dateInvalid = Boolean(from && (!isDate(from) || from > today));
+  const dateInvalid = Boolean(draft.from && (!isDate(draft.from) || draft.from > today));
+  const filtersActive = Boolean(applied.from || applied.branchId || applied.employeeId);
+  const pendingChanges = draft.from !== applied.from || draft.branchId !== applied.branchId || draft.employeeId.trim() !== applied.employeeId;
+  const formDisabled = logoutBusy || exportBusy || !online;
+  const appliedBranch = branches.find(branch => branch.id === applied.branchId);
+  const appliedSummary = [
+    applied.from && `من ${formatDate(applied.from)}`,
+    applied.branchId && `الفرع: ${appliedBranch?.name ?? applied.branchId}`,
+    applied.employeeId && `الموظف: ${applied.employeeId}`,
+  ].filter(Boolean).join(' · ');
 
-  async function exportRecords(event: FormEvent<HTMLFormElement>) {
+  function submitFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (dateInvalid || formDisabled) return;
+    const next: RecordFilters = { from: draft.from, branchId: draft.branchId, employeeId: draft.employeeId.trim() };
+    setDraft(next);
+    setExportNotice(null);
+    if (next.from === applied.from && next.branchId === applied.branchId && next.employeeId === applied.employeeId) return;
+    setApplied(next);
+  }
+
+  function clearFilters() {
+    if (formDisabled) return;
+    dateTouched.current = true;
+    setDraft(emptyFilters);
+    setApplied(emptyFilters);
+    setExportNotice(null);
+  }
+
+  async function exportRecords() {
     const token = tokenRef.current;
-    if (exportLock.current || logoutLock.current || !online || !token || !from || !isDate(from) || from > localToday()) return;
+    if (exportLock.current || logoutLock.current || !online || !token || pendingChanges) return;
     exportLock.current = true;
     setExportBusy(true);
     setExportNotice(null);
     const controller = new AbortController();
     exportController.current = controller;
     try {
-      const blob = await api.exportRecords(token, from, controller.signal);
+      const blob = await api.exportRecords(token, applied, controller.signal);
       if (!mounted.current || controller.signal.aborted) return;
       const url = URL.createObjectURL(blob);
       const timer = setTimeout(() => { URL.revokeObjectURL(url); downloads.current.delete(url); }, 30_000);
       downloads.current.set(url, timer);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `سجلات-الحضور-${from}.csv`;
+      const name = ['سجلات-الحضور', applied.from || 'الكل', applied.branchId,
+        applied.employeeId.replace(/[^\p{L}\p{N}_-]/gu, '').slice(0, 64)].filter(Boolean).join('-');
+      anchor.download = `${name}.csv`;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
@@ -193,7 +246,7 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
     } catch (error) {
       if (!mounted.current || controller.signal.aborted || isAbortError(error)) return;
       if (!accessError(error)) setExportNotice({
-        text: error instanceof ApiError && error.status === 404 ? 'لا توجد سجلات منذ التاريخ المحدد' : errorMessage(error),
+        text: error instanceof ApiError && error.status === 404 ? 'لا توجد سجلات مطابقة للتصفية المحددة' : errorMessage(error),
         error: true,
       });
     } finally {
@@ -259,31 +312,49 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
       <section className="overview" aria-labelledby="page-title">
         <div className="page-heading"><span className="eyebrow"><span className="small-line" />إدارة الحضور والانصراف</span><h1 id="page-title">سجلات الحضور</h1><p>كل بصمة في مكان واحد، لمتابعة أدقّ لفريقك.</p></div>
         <div className="stats">
-          <article className="stat-card"><div className="stat-icon sage"><Icon name="calendar" /></div><div><h2>تاريخ أحدث سجل</h2><strong className="stat-date">{list.loaded ? formatDate(list.latestDate) : '—'}</strong><span>بحسب وقت البصمة المحلي</span></div></article>
-          <article className="stat-card"><div className="stat-icon peach"><Icon name="records" /></div><div><h2>السجلات المعروضة</h2><strong className="stat-number">{list.loaded ? formatNumber(list.records.length) : '—'}<small> سجل</small></strong><span>من آخر {formatNumber(limit)} سجلاً</span></div></article>
+          <article className="stat-card"><div className="stat-icon sage"><Icon name="calendar" /></div><div><h2>{filtersActive ? 'تاريخ أحدث سجل مطابق' : 'تاريخ أحدث سجل'}</h2><strong className="stat-date">{list.loaded ? formatDate(list.latestDate) : '—'}</strong><span>بحسب وقت البصمة المحلي</span></div></article>
+          <article className="stat-card"><div className="stat-icon peach"><Icon name="records" /></div><div><h2>السجلات المعروضة</h2><strong className="stat-number">{list.loaded ? formatNumber(list.records.length) : '—'}<small> سجل</small></strong><span>من آخر {formatNumber(limit)} سجلاً{filtersActive ? ' مطابقاً للتصفية' : ''}</span></div></article>
         </div>
       </section>
 
-      <section className="export-panel" aria-labelledby="export-title">
-        <div className="export-intro"><div className="export-icon"><Icon name="download" /></div><div><h2 id="export-title">تحميل السجلات</h2><p>ملف جاهز للمراجعة، من التاريخ المحدد وحتى أحدث سجل متاح.</p></div></div>
-        <form onSubmit={event => void exportRecords(event)} className="export-form" aria-busy={exportBusy}>
-          <div className="date-field"><label htmlFor="from-date">من تاريخ</label><input id="from-date" type="date" value={from} max={today} required disabled={exportBusy || logoutBusy} aria-invalid={dateInvalid} aria-describedby="date-hint export-feedback" onChange={event => { dateTouched.current = true; setFrom(event.target.value); setExportNotice(null); }} /></div>
-          <button type="submit" className="button button-primary" disabled={exportBusy || logoutBusy || !online || !from || dateInvalid}>{exportBusy ? <span className="spinner" /> : <Icon name="download" />}{exportBusy ? 'جارٍ تجهيز الملف…' : 'تحميل السجلات'}</button>
+      <section className="records-panel filter-panel" aria-labelledby="filter-title">
+        <div className="records-toolbar">
+          <div className="records-heading"><span className="section-mark" aria-hidden="true" /><div><h2 id="filter-title">تصفية السجلات</h2><p>تُطبَّق التصفية على الجدول وعلى ملف التحميل معاً</p></div></div>
+        </div>
+        <form className="management-form filter-form" onSubmit={submitFilters} aria-busy={list.loading}>
+          <div className="management-fields">
+            <div className="management-field"><label htmlFor="filter-from">من تاريخ</label><input id="filter-from" type="date" value={draft.from} max={today} disabled={formDisabled} aria-invalid={dateInvalid} aria-describedby="filter-hint" onChange={event => { dateTouched.current = true; setDraft({ ...draft, from: event.target.value }); setExportNotice(null); }} /></div>
+            <div className="management-field"><label htmlFor="filter-branch">الفرع</label><select id="filter-branch" value={draft.branchId} disabled={formDisabled || branchLoad.loading} onChange={event => { setDraft({ ...draft, branchId: event.target.value }); setExportNotice(null); }}><option value="">كل الفروع</option>{branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></div>
+            <div className="management-field"><label htmlFor="filter-employee">رقم الموظف</label><input id="filter-employee" value={draft.employeeId} maxLength={128} placeholder="فارغ = كل الموظفين" disabled={formDisabled} onChange={event => { setDraft({ ...draft, employeeId: event.target.value }); setExportNotice(null); }} /></div>
+            <button type="submit" className="button button-primary" disabled={formDisabled || dateInvalid}><Icon name="check" />تطبيق التصفية</button>
+            <button type="button" className="button button-outline" disabled={formDisabled || (!filtersActive && !pendingChanges)} onClick={clearFilters}><Icon name="close" />مسح التصفية</button>
+          </div>
+          <p id="filter-hint" className={`management-hint ${dateInvalid ? 'text-error' : ''}`}>{dateInvalid ? 'اختر تاريخاً صالحاً لا يتجاوز تاريخ اليوم.' : pendingChanges ? 'اضغط «تطبيق التصفية» لتحديث الجدول وملف التحميل.' : filtersActive ? `التصفية المطبّقة: ${appliedSummary}` : 'اترك الحقول فارغة لعرض كل السجلات.'}</p>
         </form>
-        <p id="date-hint" className={`export-hint ${dateInvalid ? 'text-error' : ''}`}>{dateInvalid ? 'اختر تاريخاً صالحاً لا يتجاوز تاريخ اليوم.' : 'يشمل التنزيل جميع السجلات منذ تاريخ البداية، وليس المعروض في الجدول فقط.'}</p>
+        {branchLoad.message && <div className="notice notice-error management-notice" role="alert"><Icon name="warning" /><span>تعذّر تحميل قائمة الفروع. {branchLoad.message}</span><button type="button" className="button button-outline" disabled={formDisabled || branchLoad.loading} onClick={() => setBranchRevision(value => value + 1)}>إعادة المحاولة</button></div>}
+      </section>
+
+      <section className="export-panel" aria-labelledby="export-title">
+        <div className="export-intro"><div className="export-icon"><Icon name="download" /></div><div><h2 id="export-title">تحميل السجلات</h2><p>ملف جاهز للمراجعة بحسب التصفية المطبّقة أعلاه.</p></div></div>
+        <div className="export-form">
+          <button type="button" className="button button-primary" onClick={() => void exportRecords()} disabled={formDisabled || pendingChanges} aria-describedby="export-hint export-feedback">{exportBusy ? <span className="spinner" /> : <Icon name="download" />}{exportBusy ? 'جارٍ تجهيز الملف…' : 'تحميل السجلات'}</button>
+        </div>
+        <p id="export-hint" className="export-hint">{pendingChanges ? 'طبّق التصفية أولاً ليستخدم الملف القيم الجديدة.' : filtersActive ? 'يشمل التنزيل جميع السجلات المطابقة للتصفية، وليس المعروض في الجدول فقط.' : 'يشمل التنزيل جميع السجلات المسجلة، وليس المعروض في الجدول فقط.'}</p>
         <div id="export-feedback" className="export-feedback" aria-live="polite" aria-atomic="true">{exportNotice && <p className={exportNotice.error ? 'text-error' : 'text-success'}><Icon name={exportNotice.error ? 'warning' : 'check'} />{exportNotice.text}</p>}</div>
       </section>
 
       <section className="records-panel" aria-labelledby="records-title">
         <div className="records-toolbar"><div className="records-heading"><span className="section-mark" aria-hidden="true" /><div><h2 id="records-title">آخر السجلات</h2><p>تفاصيل الحضور والانصراف الواردة من أجهزة البصمة</p></div></div><div className="records-controls"><div className="limit-field"><label htmlFor="records-limit">عرض آخر</label><select id="records-limit" value={limit} disabled={logoutBusy || !online} onChange={event => changeLimit(Number(event.target.value))}><option value={25}>٢٥</option><option value={50}>٥٠</option><option value={100}>١٠٠</option></select></div><button className="button button-outline" disabled={list.loading || logoutBusy || !online} onClick={refresh}><Icon name="refresh" className={list.loading ? 'rotating' : ''} />{list.loading ? 'جارٍ التحديث…' : 'تحديث'}</button></div></div>
-        <div className="list-announcement" role="status" aria-live="polite" aria-atomic="true">{list.loading ? 'جارٍ تحميل سجلات الحضور.' : list.message ? '' : list.loaded ? `تم تحميل ${formatNumber(list.records.length)} سجلاً.` : ''}</div>
+        <div className="list-announcement" role="status" aria-live="polite" aria-atomic="true">{list.loading ? 'جارٍ تحميل سجلات الحضور.' : list.message ? '' : list.loaded ? `تم تحميل ${formatNumber(list.records.length)} سجلاً${filtersActive ? ' مطابقاً للتصفية' : ''}.` : ''}</div>
         {list.message && <div className="notice notice-error list-error" role="alert"><Icon name="warning" /><span>{list.message}{list.loaded && ' البيانات الظاهرة من آخر تحميل ناجح.'}</span><button className="button button-outline" disabled={!online || list.loading || logoutBusy} onClick={refresh}>إعادة المحاولة</button></div>}
         <div className="table-scroll" role="region" aria-label="جدول سجلات الحضور؛ يمكن تمريره أفقياً" tabIndex={0} aria-busy={list.loading}>
           <table><caption className="sr-only">آخر سجلات الحضور والانصراف، مع وقت البصمة والمنطقة الزمنية ووقت استلام السجل.</caption><thead><tr><th scope="col">الموظف</th><th scope="col">الفرع</th><th scope="col">الجهاز</th><th scope="col">وقت البصمة المحلي</th><th scope="col">الحالة</th><th scope="col">المنطقة الزمنية</th><th scope="col">وقت الاستلام<span className="th-secondary">بتوقيت جهازك</span></th></tr></thead><tbody>
             {list.loading && !list.loaded ? <SkeletonRows /> : list.records.map((record, index) => <RecordRow key={`${record.recordKey}-${index}`} record={record} />)}
           </tbody></table>
         </div>
-        {!list.loading && !list.message && list.records.length === 0 && <div className="empty-state"><span className="empty-symbol"><Icon name="records" /></span><h3>لا توجد سجلات حتى الآن</h3><p>ستظهر سجلات الحضور هنا عند وصولها من أجهزة البصمة.</p><button className="button button-outline" onClick={refresh} disabled={!online || logoutBusy}><Icon name="refresh" />تحديث السجلات</button></div>}
+        {!list.loading && !list.message && list.records.length === 0 && <div className="empty-state"><span className="empty-symbol"><Icon name="records" /></span><h3>{filtersActive ? 'لا توجد سجلات مطابقة للتصفية' : 'لا توجد سجلات حتى الآن'}</h3><p>{filtersActive ? 'جرّب تغيير التاريخ أو الفرع أو رقم الموظف، أو امسح التصفية لعرض كل السجلات.' : 'ستظهر سجلات الحضور هنا عند وصولها من أجهزة البصمة.'}</p>{filtersActive
+          ? <button className="button button-outline" onClick={clearFilters} disabled={formDisabled}><Icon name="close" />مسح التصفية</button>
+          : <button className="button button-outline" onClick={refresh} disabled={!online || logoutBusy}><Icon name="refresh" />تحديث السجلات</button>}</div>}
         {!list.loading && list.message && !list.loaded && <div className="empty-state compact"><span className="empty-symbol"><Icon name="warning" /></span><h3>لم نتمكّن من تحميل السجلات</h3><p>أعد المحاولة من الزر أعلاه بعد التحقق من الاتصال.</p></div>}
         <div className="table-footer"><span><span className={`status-dot ${list.message || !online ? 'muted' : ''}`} aria-hidden="true" />{list.loading ? 'جارٍ جلب أحدث البيانات' : list.message || !online ? 'آخر بيانات متاحة' : 'البيانات محدّثة'}</span><span>{list.loaded ? `${formatNumber(list.records.length)} سجل معروض` : 'بانتظار السجلات'}<span className="footer-separator" aria-hidden="true">·</span>وقت البصمة بحسب منطقة الجهاز</span></div>
       </section>

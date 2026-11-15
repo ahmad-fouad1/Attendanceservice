@@ -105,10 +105,6 @@ h2 { font-size: 18px; font-weight: 700; }
 .export-intro h2 { font-size: 18px; margin-bottom: 2px; }
 .export-intro p { font-size: 12px; color: #56664F; line-height: 1.9; }
 .export-form { display: flex; align-items: flex-end; gap: 12px; }
-.date-field { display: flex; flex-direction: column; gap: 4px; }
-.date-field label { font-size: 11px; font-weight: 700; color: #465A3F; }
-.date-field input { width: 177px; background: #fff; border: 1px solid #C2D0BC; color: var(--charcoal); padding: 7px 12px; border-radius: 8px; min-width: 0; font-size: 13px; direction: ltr; }
-.date-field input[aria-invalid='true'] { border-color: #9D352B; }
 .export-form .button { min-height: 45px; }
 .export-hint { grid-column: 1 / -1; font-size: 10px; color: #53664A; padding-inline-start: 65px; margin-top: 4px; }
 .export-feedback { grid-column: 1 / -1; }
@@ -276,8 +272,6 @@ tbody tr:last-child td { border-bottom: none; }
   .export-intro { margin-bottom: 4px; }
   .export-intro p { max-width: none; }
   .export-form { margin-inline-start: 57px; }
-  .date-field { flex: 1; }
-  .date-field input { width: 100%; }
   .export-hint { padding-inline-start: 57px; }
   .user-details { flex-direction: column; gap: 2px; align-items: flex-start; max-width: 200px; }
   .records-toolbar { padding: 20px 22px; }
@@ -309,6 +303,7 @@ tbody tr:last-child td { border-bottom: none; }
   .stat-card h2 { font-size: 10px; }
   .stat-card div > span { font-size: 9px; margin-top: 4px; }
   .export-panel { padding: 19px 17px 15px; margin-bottom: 22px; border-radius: 12px; }
+  .filter-panel { margin-bottom: 22px; }
   .export-intro { gap: 12px; align-items: flex-start; }
   .export-icon { width: 36px; height: 36px; border-radius: 10px; margin-top: 5px; }
   .export-icon .icon { width: 20px; height: 20px; }
@@ -316,7 +311,6 @@ tbody tr:last-child td { border-bottom: none; }
   .export-intro p { font-size: 11px; }
   .export-form { margin-inline-start: 0; gap: 9px; }
   .export-form .button { padding-inline: 12px; font-size: 11px; }
-  .date-field input { font-size: 12px; padding-inline: 9px; }
   .export-hint { padding-inline-start: 0; font-size: 9px; }
   .records-panel { border-radius: 12px; }
   .records-toolbar { flex-direction: column; align-items: stretch; padding: 18px; gap: 17px; }
@@ -369,6 +363,15 @@ tbody tr:last-child td { border-bottom: none; }
 .management-field label { font-size: 11px; font-weight: 800; color: #4D5558; }
 .management-field input { height: 44px; padding: 0 13px; border: 1px solid #E5E1D8; border-radius: 10px; background: #fff; color: var(--charcoal); font-size: 13px; min-width: 0; }
 .management-field input:focus { outline: none; border-color: var(--orange); box-shadow: 0 0 0 3px rgba(233, 120, 50, .14); }
+.management-field select { width: 100%; height: 44px; padding: 0 13px; border: 1px solid #E5E1D8; border-radius: 10px; background: #fff; color: var(--charcoal); font-size: 13px; min-width: 0; }
+.management-field select:focus { outline: none; border-color: var(--orange); box-shadow: 0 0 0 3px rgba(233, 120, 50, .14); }
+.management-field input[type='date'] { direction: ltr; }
+.management-field input[aria-invalid='true'] { border-color: #9D352B; }
+.filter-panel { margin-bottom: 26px; }
+.filter-form { padding-bottom: 20px; }
+.filter-form .button { min-width: 142px; }
+.management-notice > span { flex: 1; }
+.management-notice .button { min-height: 38px; padding: 5px 12px; font-size: 11px; }
 .management-form .button { min-height: 44px; }
 .management-hint { font-size: 10.5px; color: var(--muted); margin-top: 10px; line-height: 1.9; }
 .management-notice { margin: 4px 28px 16px; }
