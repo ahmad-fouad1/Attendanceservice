@@ -1,7 +1,7 @@
 name: attendance
 
 x-job-build: &job-build
-  context: .
+  context: ../Attendance API
   target: migrate
 
 services:
@@ -15,7 +15,7 @@ services:
 
   api:
     build:
-      context: .
+      context: ../Attendance API
       target: runtime
     image: attendance-api:local
     env_file: .env.production
