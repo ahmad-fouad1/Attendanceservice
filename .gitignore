@@ -1,11 +1,11 @@
 # Secrets and machine-specific configuration
-AttendanceAgent/config.json
-AttendanceAgent/.venv/
-AttendanceAgent/.build-venv/
-AttendanceAgent/build/
-AttendanceAgent/dist/
-AttendanceAgent/output/
-AttendanceAgent/packaging/bin/
+agents/attendance-agent/config.json
+agents/attendance-agent/.venv/
+agents/attendance-agent/.build-venv/
+agents/attendance-agent/build/
+agents/attendance-agent/dist/
+agents/attendance-agent/output/
+agents/attendance-agent/packaging/bin/
 __pycache__/
 *.py[cod]
 .env
@@ -30,5 +30,3 @@ generated/
 .vscode/
 .DS_Store
 Thumbs.db
-
-compose.dev.yaml

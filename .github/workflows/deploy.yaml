@@ -29,8 +29,8 @@ jobs:
             cd "$HOME/Attendanceservice"
 
             echo "Checking production environment file..."
-            if [ ! -f .env.production ]; then
-              echo "ERROR: .env.production not found!"
+            if [ ! -f deploy/.env.production ]; then
+              echo "ERROR: deploy/.env.production not found!"
               exit 1
             fi
 
@@ -40,20 +40,20 @@ jobs:
 
             echo "Validating Docker Compose configuration..."
             docker compose \
-              --env-file .env.production \
-              -f deploy/compose.yaml \
+              --env-file deploy/.env.production \
+              -f deploy/compose.prod.yaml \
               config --quiet
 
             echo "Rebuilding and restarting containers..."
             docker compose \
-              --env-file .env.production \
-              -f deploy/compose.yaml \
+              --env-file deploy/.env.production \
+              -f deploy/compose.prod.yaml \
               up -d --build
 
             echo "Verifying database migration status..."
             MIGRATE_ID=$(docker compose \
-              --env-file .env.production \
-              -f deploy/compose.yaml \
+              --env-file deploy/.env.production \
+              -f deploy/compose.prod.yaml \
               ps -a -q migrate)
             if [ -z "$MIGRATE_ID" ]; then
               echo "ERROR: migration container was not created."
@@ -63,8 +63,8 @@ jobs:
             if [ "$MIGRATE_EXIT" != "0" ]; then
               echo "ERROR: database migration failed with exit code $MIGRATE_EXIT."
               docker compose \
-                --env-file .env.production \
-                -f deploy/compose.yaml \
+                --env-file deploy/.env.production \
+                -f deploy/compose.prod.yaml \
                 logs --no-color migrate
               exit 1
             fi
@@ -72,8 +72,8 @@ jobs:
 
             echo "Waiting for API health check..."
             API_ID=$(docker compose \
-              --env-file .env.production \
-              -f deploy/compose.yaml \
+              --env-file deploy/.env.production \
+              -f deploy/compose.prod.yaml \
               ps -q api)
             if [ -z "$API_ID" ]; then
               echo "ERROR: API container was not created."
@@ -88,8 +88,8 @@ jobs:
               if [ "$API_HEALTH" = "unhealthy" ] || [ "$API_HEALTH" = "missing" ]; then
                 echo "ERROR: API health check status is $API_HEALTH."
                 docker compose \
-                  --env-file .env.production \
-                  -f deploy/compose.yaml \
+                  --env-file deploy/.env.production \
+                  -f deploy/compose.prod.yaml \
                   logs --no-color api
                 exit 1
               fi
@@ -98,8 +98,8 @@ jobs:
             if [ "$API_HEALTH" != "healthy" ]; then
               echo "ERROR: API did not become healthy within 60 seconds (status: $API_HEALTH)."
               docker compose \
-                --env-file .env.production \
-                -f deploy/compose.yaml \
+                --env-file deploy/.env.production \
+                -f deploy/compose.prod.yaml \
                 logs --no-color api
               exit 1
             fi
@@ -107,8 +107,8 @@ jobs:
 
             echo "Checking container status..."
             docker compose \
-              --env-file .env.production \
-              -f deploy/compose.yaml \
+              --env-file deploy/.env.production \
+              -f deploy/compose.prod.yaml \
               ps
 
             echo "Deployment completed successfully!"

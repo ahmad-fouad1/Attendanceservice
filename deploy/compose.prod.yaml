@@ -1,7 +1,7 @@
 name: attendance
 
 x-job-build: &job-build
-  context: ../Attendance API
+  context: ../apps/api
   target: migrate
 
 services:
@@ -11,12 +11,12 @@ services:
     env_file: .env.production
     volumes:
       - attendance-data:/data
-    command: ["sh", "-c", "node_modules/.bin/prisma db push --accept-data-loss && node scripts/normalize-legacy-enums.mjs"]
+    command: ["sh", "-c", "node_modules/.bin/prisma && node scripts/normalize-legacy-enums.mjs"]
     restart: "no"
 
   api:
     build:
-      context: ../Attendance API
+      context: ../apps/api
       target: runtime
     image: attendance-api:local
     env_file: .env.production
@@ -44,7 +44,7 @@ services:
 
   frontend:
     build:
-      context: ../Attendance web
+      context: ../apps/web
       args:
         VITE_API_BASE_URL: ${API_BASE_URL:?Set API_BASE_URL in .env.production}
     image: attendance-web:local
@@ -79,8 +79,8 @@ services:
     volumes:
       - attendance-data:/data
       - type: bind
-        source: ${AGENT_DIR:-../AttendanceAgent}
-        target: /AttendanceAgent
+        source: ${AGENT_DIR:-../agents/attendance-agent}
+        target: /agents/attendance-agent
         bind:
           create_host_path: false
     restart: "no"

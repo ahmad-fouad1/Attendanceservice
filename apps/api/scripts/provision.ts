@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url';
 import type { PrismaClient } from '#prisma-client';
 import { createDatabase } from '../src/database.js';
 
-// Compiled scripts live in api/dist/scripts; branch credentials belong to the sibling attendance agent.
-const configPath = fileURLToPath(new URL('../../../AttendanceAgent/config.json', import.meta.url));
+// Compiled scripts live in api/dist/scripts; the agent configuration is a sibling at the repository root.
+const configPath = fileURLToPath(new URL('../../../../agents/attendance-agent/config.json', import.meta.url));
 const branchPlaceholder = 'REPLACE_WITH_BRANCH_ID';
 const tokenPlaceholder = 'REPLACE_WITH_BRANCH_SPECIFIC_LONG_RANDOM_TOKEN';
 

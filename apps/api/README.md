@@ -4,9 +4,9 @@ Attendance has its own Express/SQLite API, React web application, Docker images 
 
 ## Applications
 
-- `Attendance API/` — this project; Node 24, Express 5, Prisma 7, SQLite.
-- `../Attendance web/` — independent Arabic RTL React/Vite application.
-- `../AttendanceAgent/` — branch fingerprint collector; its bearer-token ingestion contract sends device-local punches and employee names.
+- `apps/api/` — this project; Node 24, Express 5, Prisma 7, SQLite.
+- `apps/web/` — independent Arabic RTL React/Vite application.
+- `agents/attendance-agent/` — branch fingerprint collector; its bearer-token ingestion contract sends device-local punches and employee names.
 
 ## Authentication
 
@@ -43,7 +43,7 @@ Use `.env.example` to create missing files, and restrict env file permissions (`
 
 Prerequisites: Node 24 and npm. No VPS and no other application are required.
 
-1. In `Attendance API/`:
+1. From `apps/api/`:
 
 ```sh
 npm ci
@@ -55,7 +55,7 @@ npm start
 
 2. Create the first administrator with `npm run db:create-admin` (or `npm run db:provision` for a branch plus its agent configuration). New accounts are ACTIVE immediately; there is no approval step and no seeded password.
 
-3. In `Attendance web/`:
+3. From `apps/web/`:
 
 ```sh
 npm ci --ignore-scripts
@@ -68,25 +68,25 @@ Use different Vite ports if you run other applications locally. Open all local b
 
 ### Prepared local Docker setup
 
-`../compose.dev.yaml` manages Attendance's API, gateway and frontend only. The gateway is an unprivileged Nginx container that shares its network namespace with the API, so the API stays reachable on loopback without publishing its own port. The `attendance-dev-data` volume must already exist; it is declared external.
+`deploy/compose.dev.yaml` manages Attendance's API, gateway and frontend only. The gateway is an unprivileged Nginx container that shares its network namespace with the API, so the API stays reachable on loopback without publishing its own port. The `attendance-dev-data` volume must already exist; it is declared external.
 
 From the Attendance project root, with Docker Desktop running:
 
 ```sh
-docker compose --env-file "Attendance API/.env.docker.development" --env-file "Attendance web/.env.development" -f compose.dev.yaml build api migrate web
-docker compose --env-file "Attendance API/.env.docker.development" --env-file "Attendance web/.env.development" -f compose.dev.yaml up -d --no-deps --wait gateway api web
-docker compose --env-file "Attendance API/.env.docker.development" --env-file "Attendance web/.env.development" -f compose.dev.yaml ps
+docker compose --env-file "apps/api/.env.docker.development" --env-file "apps/web/.env.development" -f deploy/compose.dev.yaml build api migrate web
+docker compose --env-file "apps/api/.env.docker.development" --env-file "apps/web/.env.development" -f deploy/compose.dev.yaml up -d --no-deps --wait gateway api web
+docker compose --env-file "apps/api/.env.docker.development" --env-file "apps/web/.env.development" -f deploy/compose.dev.yaml ps
 ```
 
 Attendance API is published only on `localhost:8000` and the frontend on `localhost:5174`. The frontend uses the Dockerfile's separate Vite development target; production builds still reject local API URLs. Stop any host Vite server using the same frontend port before starting its container.
 
 The separate `attendance-dev-data` volume holds a copy of the local SQLite database. The `migrate` service applies the schema with `prisma db push` to that copy; `up --no-deps` does not run migrations. Neither the original SQLite database nor the production Attendance volume is mounted. Never copy local environment or backup files into production.
 
-Stop only Attendance with `docker compose --env-file "Attendance API/.env.docker.development" --env-file "Attendance web/.env.development" -f compose.dev.yaml stop api gateway web` from the project root. Do not use `--remove-orphans` or remove volumes.
+Stop only Attendance with `docker compose --env-file "apps/api/.env.docker.development" --env-file "apps/web/.env.development" -f deploy/compose.dev.yaml stop api gateway web` from the project root. Do not use `--remove-orphans` or remove volumes.
 
 ## Independent production deployment
 
-Keep `Attendance API/` and `Attendance web/` as siblings on the VPS, with `deploy/` beside them. DNS A records for both `attend` and `attend-api` must point to `162.35.161.47`.
+Keep `apps/`, `agents/`, and `deploy/` together on the VPS. DNS A records for both `attend` and `attend-api` must point to `162.35.161.47`.
 
 1. Fill `deploy/.env.production`:
 
@@ -102,22 +102,22 @@ API_BASE_URL=https://attend-api.alosratraining.online
 
 The application listens on all **container** interfaces, but Compose publishes it only on `127.0.0.1:1010`; this is not a public port. Do not use `HOST=127.0.0.1` inside the container, which would make the published port unreachable.
 
-2. The frontend receives its API URL as a build argument: Compose passes `VITE_API_BASE_URL: ${API_BASE_URL}` from `deploy/.env.production` into the web image's build stage. No `Attendance web/.env.production` file is needed on the server; that file is only for local Vite builds. Rebuild the frontend whenever `API_BASE_URL` changes.
+2. The frontend receives its API URL as a build argument: Compose passes `VITE_API_BASE_URL: ${API_BASE_URL}` from `deploy/.env.production` into the web image's build stage. No `apps/web/.env.production` file is needed on the server; that file is only for local Vite builds. Rebuild the frontend whenever `API_BASE_URL` changes.
 3. From the `deploy/` folder:
 
 ```sh
-docker compose --env-file .env.production config --quiet
-docker compose --env-file .env.production build
-docker compose --env-file .env.production up -d
-docker compose --env-file .env.production ps
-docker compose --env-file .env.production logs --tail=100 api
+docker compose --env-file .env.production -f compose.prod.yaml config --quiet
+docker compose --env-file .env.production -f compose.prod.yaml build
+docker compose --env-file .env.production -f compose.prod.yaml up -d
+docker compose --env-file .env.production -f compose.prod.yaml ps
+docker compose --env-file .env.production -f compose.prod.yaml logs --tail=100 api
 ```
 
 The one-shot SQLite migration gates the API. The frontend is a separate non-root static web container with one Nginx worker. Keep exactly one API replica. The existing `attendance_attendance-data` volume is retained. Before reusing a volume, verify its directory, database and journal/WAL files are writable by UID/GID 1000; image-layer ownership does not repair an existing root-owned volume. Do not repair ownership or modify the live database without a backup and operator approval.
 
 Clear inherited `PORT` and `FRONTEND_HTTP_PORT` before every Compose command: exported shell variables override Compose interpolation but not the container's env file, which can otherwise map the wrong port. Render Nginx using the same production port values.
 
-The optional `provision` service (`--profile tools`) creates a branch and writes its token into a bind-mounted `AttendanceAgent` folder; set `AGENT_DIR` if the agent source is not at `../AttendanceAgent`.
+The optional `provision` service (`--profile tools`) creates a branch and writes its token into a bind-mounted `agents/attendance-agent` folder; set `AGENT_DIR` if the agent source is not at `../agents/attendance-agent`.
 
 ### Attendance-only Nginx and Let's Encrypt
 

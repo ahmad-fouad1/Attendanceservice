@@ -70,7 +70,7 @@ Prerequisites:
 - Internet access on the first run, for PyPI and the WinSW download.
 
 ```powershell
-cd "C:\path\to\AttendanceAgent"
+cd "C:\path\to\Attendance project\agents\attendance-agent"
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
@@ -356,7 +356,7 @@ Source tests, run on any Windows PC with the build venv:
 .\.build-venv\Scripts\python.exe -m pytest tests -q
 ```
 
-The record-key parity test needs `node` and the compiled API (`Attendance API\dist`). It is skipped
+The record-key parity test needs `node` and the compiled API (`apps\api\dist`). It is skipped
 if either is missing. Set `$env:AGENT_EXE` to a frozen `AttendanceAgent.exe` to run
 `tests\test_process.py` against it.
 

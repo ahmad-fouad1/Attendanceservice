@@ -4,9 +4,9 @@ services:
   migrate:
     image: attendance-api-jobs:dev
     build:
-      context: ./Attendance API
+      context: ../apps/api
       target: migrate
-    env_file: ./Attendance API/.env.docker.development
+    env_file: ../apps/api/.env.docker.development
     volumes:
       - attendance-dev-data:/data
     command: ["sh", "-c", "node_modules/.bin/prisma db push --accept-data-loss && node scripts/normalize-legacy-enums.mjs"]
@@ -19,8 +19,8 @@ services:
     ports:
       - "127.0.0.1:${PORT}:8080"
     volumes:
-      - ./Attendance API/deploy/nginx/attendance-dev.conf.template:/etc/nginx/templates/default.conf.template:ro
-      - ./Attendance web/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/attendance-dev.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ../apps/web/nginx.conf:/etc/nginx/nginx.conf:ro
     read_only: true
     tmpfs:
       - /tmp:mode=1777
@@ -31,9 +31,9 @@ services:
   api:
     image: attendance-api:dev
     build:
-      context: ./Attendance API
+      context: ../apps/api
       target: runtime
-    env_file: ./Attendance API/.env.docker.development
+    env_file: ../apps/api/.env.docker.development
     network_mode: service:gateway
     volumes:
       - attendance-dev-data:/data
@@ -50,9 +50,9 @@ services:
   web:
     image: attendance-web:dev
     build:
-      context: ./Attendance web
+      context: ../apps/web
       target: development
-    env_file: ./Attendance web/.env.development
+    env_file: ../apps/web/.env.development
     ports:
       - "127.0.0.1:${VITE_DEV_PORT}:${VITE_DEV_PORT}"
     tmpfs: [/tmp]
