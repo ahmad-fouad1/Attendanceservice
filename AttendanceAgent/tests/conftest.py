@@ -91,6 +91,7 @@ class FakeDevice:
 
     def __init__(self) -> None:
         self.records: list[Any] = []
+        self.users: list[Any] = []
         self.fail: Exception | None = None
         self.connects = 0
 
@@ -100,6 +101,9 @@ class FakeDevice:
         class Connection:
             def get_time(self):
                 return datetime.now(CAIRO).replace(tzinfo=None)
+
+            def get_users(self):
+                return list(device.users)
 
             def get_attendance(self):
                 return list(device.records)

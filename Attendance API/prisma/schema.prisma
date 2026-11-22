@@ -7,18 +7,46 @@ datasource db {
   provider = "sqlite"
 }
 
-// A branch owns its API credential and all registered fingerprint devices.
+enum AttendanceStatus {
+  ABSENT
+  OUT_OF_SHIFT
+  NOT_COMPLETE_SHIFT
+  COMPLETE_SHIFT
+}
+
+enum AdminStatus {
+  ACTIVE
+  DISABLED
+  LOCKED
+}
+
+enum PunchType {
+  CLOCK_IN
+  CLOCK_OUT
+}
+
+// A branch owns its API credential and one fingerprint device.
 model Branch {
-  id           String   @id
-  name         String
-  apiTokenHash String   @unique
-  devices      Device[]
+  id                   String                       @id
+  name                 String
+  apiTokenHash         String                       @unique
+  shift1OnDutyMinutes  Int                          @default(60)
+  shift1OffDutyMinutes Int                          @default(540)
+  shift2OnDutyMinutes  Int                          @default(540)
+  shift2OffDutyMinutes Int                          @default(1020)
+  shift3OnDutyMinutes  Int                          @default(1020)
+  shift3OffDutyMinutes Int                          @default(60)
+  device               Device?
+  attendanceRecords    AttendanceRecord[]
+  dailyAttendances     DailyAttendance[]
+  shiftAssignments     EmployeeShiftAssignment[]
+  statistics           BranchAttendanceStatistics?
 }
 
 // Device identity is scoped to a branch; the compound primary key is also
 // the relation target used by AttendanceRecord.
 model Device {
-  branchId          String
+  branchId          String             @unique
   id                String
   model             String
   ipAddress         String
@@ -37,45 +65,94 @@ model AttendanceRecord {
   branchId        String
   deviceId        String
   employeeId      String
+  employeeName    String?
   deviceRecordUid Int
-  occurredAtUtc   DateTime
   occurredAtLocal String
-  timeZone        String
-  status          Int
-  punch           Int
+  punch           PunchType
   schemaVersion   Int
   deviceIp        String
   deviceModel     String
   sentAtUtc       DateTime
   receivedAtUtc   DateTime @default(now())
+  branch          Branch   @relation(fields: [branchId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   device          Device   @relation(fields: [branchId, deviceId], references: [branchId, id], onDelete: Restrict, onUpdate: Restrict)
 
-  @@index([branchId, occurredAtUtc])
-  @@index([branchId, deviceId, occurredAtUtc])
-  @@index([branchId, employeeId, occurredAtUtc])
-  @@index([occurredAtUtc, recordKey])
+  @@index([branchId, occurredAtLocal])
+  @@index([branchId, deviceId, occurredAtLocal])
+  @@index([branchId, employeeId, occurredAtLocal])
+  @@index([employeeId])
   @@index([occurredAtLocal])
 }
 
-model Session {
-  idHash               String   @id
-  encryptedAccessToken String
-  encryptedIdToken     String
-  subject              String
-  expiresAt            DateTime
+// One normalized report row per employee, local date, and branch shift.
+model DailyAttendance {
+  id                  String   @id
+  branchId            String
+  employeeId          String
+  employeeName        String?
+  department          String?
+  attendanceDate      String
+  shiftNumber         Int
+  assignedShiftNumber Int?
+  onDuty              String
+  offDuty             String
+  clockIn             String?
+  clockOut            String?
+  attTimeMinutes      Int?
+  lateMinutes         Int?
+  earlyMinutes        Int?
+  overtimeMinutes     Int        @default(0)
+  attStatus           AttendanceStatus?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  branch              Branch   @relation(fields: [branchId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
-  @@index([expiresAt])
+  @@unique([branchId, employeeId, attendanceDate, shiftNumber])
+  @@index([branchId, attendanceDate])
+  @@index([branchId, employeeId, attendanceDate])
 }
 
-model AuthTransaction {
-  idHash       String   @id
-  state        String
-  nonce        String
-  codeVerifier String
-  returnTo     String
-  expiresAt    DateTime
+// Human-readable name for a device employee id. Names are company-wide and
+// intentionally independent from AttendanceRecord: an unknown employee id must
+// keep ingesting and simply resolves to no name until an administrator assigns one.
+model Employee {
+  id                String                       @id
+  name              String
+  department        String?
+  createdAt         DateTime                     @default(now())
+  updatedAt         DateTime                     @updatedAt
+  shiftAssignments  EmployeeShiftAssignment[]
+}
 
-  @@index([expiresAt])
+// An employee may have no assignment. A non-null value is the expected branch shift number (1-3).
+model EmployeeShiftAssignment {
+  branchId            String
+  employeeId          String
+  assignedShiftNumber Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  branch              Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  employee            Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@id([branchId, employeeId])
+  @@index([employeeId])
+}
+
+// Current branch snapshot. The two late counters are intentionally kept for month-over-month comparison.
+model BranchAttendanceStatistics {
+  branchId                 String   @id
+  lateEmployeeThisMonth    Int      @default(0)
+  lateEmployeeLastMonth    Int      @default(0)
+  onTimeEmployeeThisMonth          Int      @default(0)
+  absentEmployeeThisMonth          Int      @default(0)
+  incompleteShiftEmployeeThisMonth Int      @default(0)
+  overtimeMinutesThisMonth         Int      @default(0)
+  // Nullable so existing statistics rows can be upgraded without data loss;
+  // refresh/rebuild operations populate the current reporting period.
+  periodYear               Int?
+  periodMonth              Int?
+  updatedAt                DateTime @updatedAt
+  branch                   Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
 }
 
 // Attendance administrator. There is no role column: every active account has
@@ -87,7 +164,7 @@ model Admin {
   email        String?        @unique
   passwordHash String
   gender       String?
-  status       String         @default("ACTIVE")
+  status       AdminStatus    @default(ACTIVE)
   branchId     String?
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt

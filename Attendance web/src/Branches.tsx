@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, errorMessage, isAbortError } from './api.ts';
-import type { ApiClient, Branch, Device } from './api.ts';
+import type { ApiClient, Branch, BranchShiftInput, Device } from './api.ts';
 import { formatNumber, formatReceived } from './format.ts';
 import { Icon } from './Icons.tsx';
 
@@ -9,6 +9,16 @@ const identifierPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 type Load = { loading: boolean; loaded: boolean; message: string };
 const initialLoad: Load = { loading: true, loaded: false, message: '' };
+const defaultShifts: BranchShiftInput = {
+  shift1OnDuty: '01:00', shift1OffDuty: '09:00',
+  shift2OnDuty: '09:00', shift2OffDuty: '17:00',
+  shift3OnDuty: '17:00', shift3OffDuty: '01:00',
+};
+const shiftGroups = [
+  { number: 1, onDuty: 'shift1OnDuty', offDuty: 'shift1OffDuty' },
+  { number: 2, onDuty: 'shift2OnDuty', offDuty: 'shift2OffDuty' },
+  { number: 3, onDuty: 'shift3OnDuty', offDuty: 'shift3OffDuty' },
+] as const;
 
 type ActionNotice = { text: string; error: boolean } | null;
 
@@ -40,11 +50,12 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
   const [selected, setSelected] = useState('');
   const [devices, setDevices] = useState<Device[]>([]);
   const [deviceLoad, setDeviceLoad] = useState<Load>({ loading: false, loaded: false, message: '' });
-  const [branchForm, setBranchForm] = useState({ id: '', name: '' });
+  const [branchForm, setBranchForm] = useState({ id: '', name: '', ...defaultShifts });
   const [deviceForm, setDeviceForm] = useState({ id: '', model: '', ipAddress: '' });
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<ActionNotice>(null);
   const [created, setCreated] = useState<{ branch: Branch; token: string | null } | null>(null);
+  const [shiftDialog, setShiftDialog] = useState<{ branch: Branch; values: BranchShiftInput; loading: boolean; error: string } | null>(null);
   const [copyNotice, setCopyNotice] = useState('');
   const [confirming, setConfirming] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
@@ -119,11 +130,12 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await api.createBranch(token, { id, name }, new AbortController().signal);
+      const { id: _id, name: _name, ...shifts } = branchForm;
+      const result = await api.createBranch(token, { id, name, ...shifts }, new AbortController().signal);
       if (!mounted.current) return;
       setCreated({ branch: result.branch, token: result.apiToken });
       setCopyNotice('');
-      setBranchForm({ id: '', name: '' });
+      setBranchForm({ id: '', name: '', ...defaultShifts });
       setSelected(result.branch.id);
       setRevision(value => value + 1);
       setNotice({ text: 'تمت إضافة الفرع بنجاح.', error: false });
@@ -233,6 +245,44 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
     }
   }
 
+  async function openShiftDialog(branch: Branch) {
+    setShiftDialog({ branch, values: defaultShifts, loading: true, error: '' });
+    try {
+      const rows = await api.shifts(token, branch.id, new AbortController().signal);
+      setShiftDialog(current => current?.branch.id !== branch.id ? current : {
+        branch, loading: false, error: '', values: {
+          shift1OnDuty: rows[0]?.onDuty ?? defaultShifts.shift1OnDuty,
+          shift1OffDuty: rows[0]?.offDuty ?? defaultShifts.shift1OffDuty,
+          shift2OnDuty: rows[1]?.onDuty ?? defaultShifts.shift2OnDuty,
+          shift2OffDuty: rows[1]?.offDuty ?? defaultShifts.shift2OffDuty,
+          shift3OnDuty: rows[2]?.onDuty ?? defaultShifts.shift3OnDuty,
+          shift3OffDuty: rows[2]?.offDuty ?? defaultShifts.shift3OffDuty,
+        },
+      });
+    } catch (error) {
+      setShiftDialog(current => current?.branch.id !== branch.id ? current : {
+        ...current, loading: false, error: failureText(error, {}),
+      });
+      if (unauthorized(error)) onUnauthorized();
+    }
+  }
+
+  async function saveShiftDialog(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!shiftDialog || busy || !online || shiftDialog.loading) return;
+    setBusy(true);
+    try {
+      await api.updateShifts(token, shiftDialog.branch.id, shiftDialog.values, new AbortController().signal);
+      setShiftDialog(null);
+      setNotice({ text: `تم حفظ ورديات ${shiftDialog.branch.name}.`, error: false });
+    } catch (error) {
+      if (unauthorized(error)) onUnauthorized();
+      setShiftDialog(current => current ? { ...current, error: failureText(error, {}) } : null);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
   const selectedBranch = branches.find(branch => branch.id === selected) ?? null;
   const formDisabled = busy || !online;
 
@@ -251,6 +301,21 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
           <div className="management-field"><label htmlFor="branch-name">اسم الفرع</label><input id="branch-name" value={branchForm.name} maxLength={128} placeholder="الفرع الرئيسي" disabled={formDisabled} onChange={event => setBranchForm({ ...branchForm, name: event.target.value })} /></div>
           <button className="button button-primary" type="submit" disabled={formDisabled || !branchForm.id || !branchForm.name}>{busy ? <span className="spinner" /> : <Icon name="branch" />}إضافة فرع</button>
         </div>
+        <fieldset className="shift-editor">
+          <legend>مواعيد الورديات</legend>
+          <p className="management-hint">حدد وقت البداية والنهاية لكل وردية. يمكنك استخدام المواعيد الافتراضية أو تعديلها قبل إنشاء الفرع.</p>
+          <div className="shift-editor-grid">{shiftGroups.map(group => {
+            const onDuty = group.onDuty as keyof BranchShiftInput;
+            const offDuty = group.offDuty as keyof BranchShiftInput;
+            return <section className="shift-card" key={group.number} aria-label={`الوردية ${group.number}`}>
+              <h3><span>{group.number}</span> الوردية {group.number}</h3>
+              <div className="shift-card-times">
+                <div className="management-field"><label htmlFor={`new-${onDuty}`}>من</label><input id={`new-${onDuty}`} type="time" dir="ltr" value={branchForm[onDuty]} disabled={formDisabled} onChange={event => setBranchForm({ ...branchForm, [onDuty]: event.target.value })} /></div>
+                <div className="management-field"><label htmlFor={`new-${offDuty}`}>إلى</label><input id={`new-${offDuty}`} type="time" dir="ltr" value={branchForm[offDuty]} disabled={formDisabled} onChange={event => setBranchForm({ ...branchForm, [offDuty]: event.target.value })} /></div>
+              </div>
+            </section>;
+          })}</div>
+        </fieldset>
         <p className="management-hint">يُولَّد مفتاح اتصال جديد للفرع ويُعرض مرة واحدة بعد الإضافة.</p>
       </form>
 
@@ -271,7 +336,7 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
             <td><bdi className="device-id">{branch.id}</bdi></td>
             <td>{formatNumber(branch.deviceCount)}</td>
             <td>{formatNumber(branch.recordCount)}</td>
-            <td className="row-actions">{confirming === `branch:${branch.id}`
+            <td className="row-actions"><button className="button button-outline" type="button" disabled={formDisabled || busy} onClick={() => void openShiftDialog(branch)}>تعديل الورديات</button>{confirming === `branch:${branch.id}`
               ? <><button className="button button-danger" type="button" disabled={formDisabled} onClick={() => void removeBranch(branch.id)}>تأكيد الحذف</button><button className="button button-outline" type="button" disabled={busy} onClick={() => setConfirming(null)}>إلغاء</button></>
               : <button className="button button-outline danger-text" type="button" disabled={formDisabled || branchLoad.loading} onClick={() => setConfirming(`branch:${branch.id}`)}><Icon name="trash" />حذف</button>}</td>
           </tr>)}</tbody>
@@ -280,6 +345,29 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
 
       {!branchLoad.loading && branchLoad.loaded && !branchLoad.message && branches.length === 0 && <div className="empty-state compact"><span className="empty-symbol"><Icon name="branch" /></span><h3>لا توجد فروع بعد</h3><p>أضف الفرع الأول من النموذج أعلاه لبدء تسجيل الأجهزة.</p></div>}
     </section>
+
+    {shiftDialog && <div className="shift-dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !busy) setShiftDialog(null); }}>
+      <section className="shift-dialog" role="dialog" aria-modal="true" aria-labelledby="shift-dialog-title">
+        <header className="shift-dialog-header"><div><h2 id="shift-dialog-title">ورديات {shiftDialog.branch.name}</h2><p>عدّل وقت بداية ونهاية كل وردية.</p></div><button className="icon-button" type="button" aria-label="إغلاق" disabled={busy} onClick={() => setShiftDialog(null)}><Icon name="close" /></button></header>
+        <form onSubmit={event => void saveShiftDialog(event)}>
+          {shiftDialog.loading ? <div className="empty-state compact"><span className="spinner" /><p>جارٍ تحميل الورديات…</p></div> : <>
+            {shiftDialog.error && <div className="notice notice-error" role="alert"><Icon name="warning" /><span>{shiftDialog.error}</span></div>}
+            <div className="shift-editor-grid">{shiftGroups.map(group => {
+              const onDuty = group.onDuty as keyof BranchShiftInput;
+              const offDuty = group.offDuty as keyof BranchShiftInput;
+              return <section className="shift-card" key={`dialog-${group.number}`}>
+                <h3><span>{group.number}</span> الوردية {group.number}</h3>
+                <div className="shift-card-times">
+                  <div className="management-field"><label htmlFor={`dialog-${onDuty}`}>من</label><input id={`dialog-${onDuty}`} type="time" dir="ltr" required value={shiftDialog.values[onDuty]} disabled={busy} onChange={event => setShiftDialog({ ...shiftDialog, values: { ...shiftDialog.values, [onDuty]: event.target.value } })} /></div>
+                  <div className="management-field"><label htmlFor={`dialog-${offDuty}`}>إلى</label><input id={`dialog-${offDuty}`} type="time" dir="ltr" required value={shiftDialog.values[offDuty]} disabled={busy} onChange={event => setShiftDialog({ ...shiftDialog, values: { ...shiftDialog.values, [offDuty]: event.target.value } })} /></div>
+                </div>
+              </section>;
+            })}</div>
+          </>}
+          <footer className="shift-dialog-footer"><button className="button button-outline" type="button" disabled={busy} onClick={() => setShiftDialog(null)}>إلغاء</button><button className="button button-primary" type="submit" disabled={busy || shiftDialog.loading}>{busy ? <span className="spinner" /> : null}حفظ التغييرات</button></footer>
+        </form>
+      </section>
+    </div>}
 
     <section className="records-panel" aria-labelledby="devices-title">
       <div className="records-toolbar">

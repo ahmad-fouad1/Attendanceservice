@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import requests
+from types import SimpleNamespace
 
 import agent
 from conftest import free_port, outbox, punch
@@ -27,6 +28,21 @@ def test_happy_path_uploads_and_acknowledges(write_config, device, server):
     assert len(server.records) == 3
     assert pending(agent.DB_PATH) == [] and len(sent(agent.DB_PATH)) == 3
     assert agent.pending_summary()["pending_records"] == 0
+
+
+def test_device_profile_name_is_sent_and_removed_fields_are_absent(write_config, device, server):
+    write_config(api_url=server.url)
+    device.users = [SimpleNamespace(user_id="1", name="Ahmed Ali")]
+    device.records = [punch("1", 30)]
+
+    agent.sync_once()
+
+    record = next(iter(server.records.values()))
+    assert record["employeeId"] == "1"
+    assert record["employeeName"] == "Ahmed Ali"
+    assert "timeZone" not in record
+    assert "occurredAtUtc" not in record
+    assert "status" not in record
 
 
 def test_device_failure_still_uploads_queue_and_keeps_checkpoint(write_config, device, server):

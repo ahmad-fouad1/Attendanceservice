@@ -12,11 +12,9 @@ export interface AttendanceInput {
   deviceId: string;
   deviceRecordUid: number;
   employeeId: string;
-  occurredAtUtc: string;
-  status: number;
-  punch: number;
+  employeeName: string | null;
   occurredAtLocal: string;
-  timeZone: string;
+  punch: number;
 }
 
 export interface IngestPayload {
@@ -70,7 +68,7 @@ function integer(value: unknown, label: string): asserts value is number {
 }
 
 function recordKey(record: AttendanceInput): string {
-  const keys: (keyof AttendanceInput)[] = ['branchId', 'deviceId', 'deviceRecordUid', 'employeeId', 'occurredAtUtc', 'status', 'punch'];
+  const keys: (keyof AttendanceInput)[] = ['branchId', 'deviceId', 'deviceRecordUid', 'employeeId', 'occurredAtLocal', 'punch'];
   const material = Object.fromEntries(keys.sort().map((key) => [key, record[key]]));
   // Python json.dumps defaults to ensure_ascii=True, including DEL and UTF-16 surrogate pairs.
   const canonical = JSON.stringify(material).replace(/[\u007f-\uffff]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
@@ -91,31 +89,19 @@ export function validatePayload(body: unknown): IngestPayload {
 
   const inputRecords: unknown[] = body.records;
   const records: AttendanceInput[] = [];
-  const checkedZones = new Set<string>();
   for (const [index, record] of inputRecords.entries()) {
     const label = `records[${index}]`;
-    fields(record, ['recordKey', 'branchId', 'deviceId', 'deviceRecordUid', 'employeeId', 'occurredAtUtc', 'status', 'punch', 'occurredAtLocal', 'timeZone'], label);
+    fields(record, ['recordKey', 'branchId', 'deviceId', 'deviceRecordUid', 'employeeId', 'employeeName', 'occurredAtLocal', 'punch'], label);
     text(record.branchId, 128, `${label}.branchId`);
     text(record.deviceId, 128, `${label}.deviceId`);
     if (record.branchId !== body.branchId || record.deviceId !== body.deviceId) {
       throw new RequestError(403, 'UNAUTHORIZED_DEVICE', 'Record branch/device identifiers must match the request.');
     }
     text(record.employeeId, 128, `${label}.employeeId`);
+    if (record.employeeName !== null) text(record.employeeName, 128, `${label}.employeeName`);
     integer(record.deviceRecordUid, `${label}.deviceRecordUid`);
-    integer(record.status, `${label}.status`);
-    integer(record.punch, `${label}.punch`);
-    timestamp(record.occurredAtUtc, `${label}.occurredAtUtc`);
+    if (record.punch !== 0 && record.punch !== 1) invalid(`${label}.punch must be 0 (Clock In) or 1 (Clock Out).`);
     timestamp(record.occurredAtLocal, `${label}.occurredAtLocal`, true);
-    text(record.timeZone, 64, `${label}.timeZone`);
-    if (!checkedZones.has(record.timeZone)) {
-      if (!/^[A-Za-z][A-Za-z0-9_+./-]*$/.test(record.timeZone)) invalid(`${label}.timeZone must be an IANA timezone.`);
-      try {
-        new Intl.DateTimeFormat('en-US', { timeZone: record.timeZone });
-      } catch {
-        invalid(`${label}.timeZone must be an IANA timezone.`);
-      }
-      checkedZones.add(record.timeZone);
-    }
     if (typeof record.recordKey !== 'string' || !/^[a-f0-9]{64}$/.test(record.recordKey)) {
       invalid(`${label}.recordKey does not match the attendance data.`);
     }
@@ -125,11 +111,9 @@ export function validatePayload(body: unknown): IngestPayload {
       deviceId: record.deviceId,
       deviceRecordUid: record.deviceRecordUid,
       employeeId: record.employeeId,
-      occurredAtUtc: record.occurredAtUtc,
-      status: record.status,
-      punch: record.punch,
+      employeeName: record.employeeName,
       occurredAtLocal: record.occurredAtLocal,
-      timeZone: record.timeZone,
+      punch: record.punch,
     };
     if (validated.recordKey !== recordKey(validated)) {
       invalid(`${label}.recordKey does not match the attendance data.`);

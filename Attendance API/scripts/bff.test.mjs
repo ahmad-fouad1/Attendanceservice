@@ -11,6 +11,7 @@ import { createAuthRouter } from '../dist/src/routes/auth.routes.js';
 import { createRecordsRouter, csvCell, parseFilters, parseFrom, parseLimit, strictQuery } from '../dist/src/routes/records.routes.js';
 import { createBranchesRouter } from '../dist/src/routes/branches.routes.js';
 import { createAdminsRouter } from '../dist/src/routes/admins.routes.js';
+import { createEmployeesRouter } from '../dist/src/routes/employees.routes.js';
 import { adminView, authenticateAdmin, createAdminSession, hashId, randomId } from '../dist/src/services/admin-auth.service.js';
 import { hashPassword, verifyPassword } from '../dist/src/services/password.service.js';
 
@@ -61,7 +62,10 @@ function fixture() {
   const sessions = new Map();
   const branches = new Map();
   const devices = new Map();
+  const employees = new Map();
   const attendance = [];
+  const daily = [];
+  const statistics = new Map();
   const deviceKey = (branchId, id) => `${branchId}/${id}`;
   const calls = { queries: [] };
   const db = {
@@ -133,12 +137,18 @@ function fixture() {
         return rows.map((branch) => ({
           id: branch.id,
           name: branch.name,
-          _count: { devices: [...devices.values()].filter((device) => device.branchId === branch.id).length },
+          device: [...devices.values()].find((device) => device.branchId === branch.id)
+            ? { id: [...devices.values()].find((device) => device.branchId === branch.id).id }
+            : null,
         }));
       },
       async findUnique({ where, select }) {
         const branch = branches.get(where.id);
         if (!branch) return null;
+        if (select?.device) {
+          const device = [...devices.values()].find((item) => item.branchId === branch.id);
+          return { id: branch.id, device: device ? { id: device.id } : null };
+        }
         if (select?.devices) {
           const take = select.devices.take ?? Infinity;
           return {
@@ -186,7 +196,9 @@ function fixture() {
       },
       async findUnique({ where, select }) {
         const key = where.branchId_id ?? where;
-        const device = devices.get(deviceKey(key.branchId, key.id));
+        const device = where.branchId_id
+          ? devices.get(deviceKey(key.branchId, key.id))
+          : [...devices.values()].find((item) => item.branchId === key.branchId);
         if (!device) return null;
         if (select?.attendanceRecords) {
           const take = select.attendanceRecords.take ?? Infinity;
@@ -222,15 +234,79 @@ function fixture() {
         return device;
       },
     },
+    employee: {
+      async findMany({ where } = {}) {
+        let rows = [...employees.values()];
+        if (where?.id?.in) rows = rows.filter((employee) => where.id.in.includes(employee.id));
+        return rows.sort((a, b) => a.createdAt - b.createdAt).map((employee) => ({
+          id: employee.id, name: employee.name, createdAt: employee.createdAt, updatedAt: employee.updatedAt,
+        }));
+      },
+      async findUnique({ where }) { return employees.get(where.id) ?? null; },
+      async create({ data }) {
+        if (employees.has(data.id)) throw Object.assign(new Error('unique'), { code: 'P2002' });
+        const employee = { ...data, createdAt: new Date(), updatedAt: new Date() };
+        employees.set(employee.id, employee);
+        return employee;
+      },
+      async update({ where, data }) {
+        const employee = employees.get(where.id);
+        if (!employee) throw Object.assign(new Error('missing'), { code: 'P2025' });
+        Object.assign(employee, data, { updatedAt: new Date() });
+        return employee;
+      },
+      async delete({ where }) {
+        const employee = employees.get(where.id);
+        if (!employee) throw Object.assign(new Error('missing'), { code: 'P2025' });
+        employees.delete(where.id);
+        return employee;
+      },
+    },
     attendanceRecord: {
       async findMany(query) { calls.queries.push(query); return []; },
       async aggregate() { return { _max: { occurredAtLocal: null } }; },
-      async groupBy() {
+      async groupBy({ by = [] } = {}) {
+        if (by.includes('employeeId')) {
+          const stats = new Map();
+          for (const record of attendance) {
+            if (typeof record.employeeId !== 'string') continue;
+            const stat = stats.get(record.employeeId) ?? {
+              employeeId: record.employeeId, _count: { _all: 0 }, _max: { occurredAtLocal: null },
+            };
+            stat._count._all += 1;
+            if (typeof record.occurredAtLocal === 'string'
+              && (stat._max.occurredAtLocal === null || record.occurredAtLocal > stat._max.occurredAtLocal)) {
+              stat._max.occurredAtLocal = record.occurredAtLocal;
+            }
+            stats.set(record.employeeId, stat);
+          }
+          return [...stats.values()];
+        }
         const counts = new Map();
         for (const record of attendance) {
           counts.set(record.branchId, (counts.get(record.branchId) ?? 0) + 1);
         }
         return [...counts].map(([branchId, count]) => ({ branchId, _count: { _all: count } }));
+      },
+    },
+    dailyAttendance: {
+      async findMany(query) { calls.queries.push(query); return daily; },
+      async aggregate() { return { _max: { attendanceDate: null } }; },
+    },
+    branchAttendanceStatistics: {
+      async create({ data }) {
+        const row = { branchId: data.branchId, lateEmployeeThisMonth: 0, lateEmployeeLastMonth: 0,
+          onTimeEmployeeThisMonth: 0, absentEmployeeThisMonth: 0,
+          incompleteShiftEmployeeThisMonth: 0, overtimeMinutesThisMonth: 0,
+          periodYear: data.periodYear, periodMonth: data.periodMonth };
+        statistics.set(data.branchId, row); return row;
+      },
+      async upsert({ where, create }) {
+        const row = statistics.get(where.branchId) ?? { branchId: create.branchId, lateEmployeeThisMonth: 0,
+          lateEmployeeLastMonth: 0, onTimeEmployeeThisMonth: 0, absentEmployeeThisMonth: 0,
+          incompleteShiftEmployeeThisMonth: 0, overtimeMinutesThisMonth: 0,
+          periodYear: create.periodYear, periodMonth: create.periodMonth };
+        statistics.set(where.branchId, row); return row;
       },
     },
     async $transaction(callback) { return callback(db); },
@@ -239,6 +315,7 @@ function fixture() {
   const records = createRecordsRouter({ db });
   const branchesRouter = createBranchesRouter({ db });
   const adminsRouter = createAdminsRouter({ db });
+  const employeesRouter = createEmployeesRouter({ db });
   async function addAdmin(overrides = {}) {
     const admin = {
       id: randomUUID(), name: 'مدير', phone: '01012345678', email: null, gender: null,
@@ -255,7 +332,8 @@ function fixture() {
   const login = (body) => invoke(auth, 'POST', '/login', request('/api/v1/auth/login', { 'content-type': 'application/json' }, 'POST', body));
   return {
     admins, sessions, calls, db, auth, records, addAdmin, authHeaders, login,
-    branchesRouter, branchRows: branches, deviceRows: devices, attendance, adminsRouter,
+    branchesRouter, branchRows: branches, deviceRows: devices, attendance, daily, statistics, adminsRouter,
+    employeesRouter, employeeRows: employees,
   };
 }
 
@@ -448,7 +526,7 @@ test('device administration validates input and blocks deletion when history exi
     isActive: true, recordCount: 0, createdAt: '2026-01-01T00:00:00.000Z',
   });
   await assert.rejects(() => addDevice('branch-local', { id: 'K30-BRANCH-01', model: 'x', ipAddress: '192.168.1.2' }),
-    (error) => error.status === 409 && error.code === 'DEVICE_EXISTS');
+    (error) => error.status === 409 && error.code === 'BRANCH_HAS_DEVICE');
   await assert.rejects(() => addDevice('missing', { id: 'D1', model: 'x', ipAddress: '192.168.1.2' }),
     (error) => error.status === 404 && error.code === 'BRANCH_NOT_FOUND');
   await assert.rejects(() => addDevice('branch-local', { id: 'D2', model: 'x', ipAddress: '999.1.1.1' }),
@@ -512,25 +590,30 @@ test('CSV neutralizes formulas after whitespace and escapes quotes, commas, CR, 
 });
 
 function stored(index, date = '2024-02-29T08:00:00') {
-  return { recordKey: String(index).padStart(64, '0'), employeeId: '=FORMULA', branchId: 'branch', deviceId: 'device',
-    occurredAtUtc: new Date(`${date}Z`), occurredAtLocal: date, timeZone: 'UTC', status: 0, punch: 1,
-    receivedAtUtc: new Date('2024-03-01T00:00:00Z'), device: { branch: { name: 'الفرع' } } };
+  return { id: String(index).padStart(36, '0'), employeeId: '=FORMULA', employeeName: null,
+    branchId: 'branch', attendanceDate: date.slice(0, 10), shiftNumber: 1,
+    assignedShiftNumber: 1, department: null, onDuty: '08:00', offDuty: '16:00',
+    clockIn: date, clockOut: `${date.slice(0, 10)}T16:00:00`, attTimeMinutes: 480,
+    lateMinutes: 0, earlyMinutes: 0, overtimeMinutes: 0, attStatus: 'COMPLETE_SHIFT',
+    branch: { name: 'الفرع' } };
 }
 
 test('records produce exact DTO and global latest local date with stable UTC/key ordering', async () => {
   const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
-  f.db.attendanceRecord.findMany = async (query) => { assert.equal(query.take, 50); assert.deepEqual(query.orderBy, [{ occurredAtUtc: 'desc' }, { recordKey: 'desc' }]); return [stored(1)]; };
-  f.db.attendanceRecord.aggregate = async () => ({ _max: { occurredAtLocal: '2024-03-02T00:00:00' } });
+  f.db.dailyAttendance.findMany = async (query) => { assert.equal(query.take, 50); assert.deepEqual(query.orderBy, [{ attendanceDate: 'desc' }, { shiftNumber: 'desc' }, { id: 'desc' }]); return [stored(1)]; };
+  f.db.dailyAttendance.aggregate = async () => ({ _max: { attendanceDate: '2024-03-02' } });
   const res = await invoke(f.records, 'GET', '/records', request('/api/v1/attendance/records', headers));
   assert.equal(res.body.latestDate, '2024-03-02');
-  assert.deepEqual(Object.keys(res.body.records[0]).sort(), ['recordKey', 'employeeId', 'branchId', 'branchName', 'deviceId', 'occurredAtLocal', 'timeZone', 'status', 'punch', 'receivedAtUtc'].sort());
+  assert.deepEqual(Object.keys(res.body.records[0]).sort(), ['recordKey', 'employeeId', 'employeeName', 'branchId', 'branchName',
+    'attendanceDate', 'shiftNumber', 'assignedShiftNumber', 'department', 'onDuty', 'offDuty', 'clockIn', 'clockOut',
+    'attTimeMinutes', 'lateMinutes', 'earlyMinutes', 'overtimeMinutes', 'attStatus'].sort());
 });
 
 test('records apply each filter alone or combined to both rows and latestDate', async () => {
   const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
   const seen = [];
-  f.db.attendanceRecord.findMany = async (query) => { seen.push(query); return [stored(1)]; };
-  f.db.attendanceRecord.aggregate = async (query) => { seen.push(query); return { _max: { occurredAtLocal: '2024-03-02T00:00:00' } }; };
+  f.db.dailyAttendance.findMany = async (query) => { seen.push(query); return [stored(1)]; };
+  f.db.dailyAttendance.aggregate = async (query) => { seen.push(query); return { _max: { attendanceDate: '2024-03-02' } }; };
   const get = (query) => invoke(f.records, 'GET', '/records', request(`/api/v1/attendance/records${query}`, headers));
 
   await get('?limit=25');
@@ -538,12 +621,12 @@ test('records apply each filter alone or combined to both rows and latestDate', 
 
   seen.length = 0;
   const combined = await get('?from=2024-02-29&branchId=BRANCH-01&employeeId=1024');
-  const where = { occurredAtLocal: { gte: '2024-02-29' }, branchId: 'BRANCH-01', employeeId: '1024' };
+  const where = { attendanceDate: { gte: '2024-02-29' }, branchId: 'BRANCH-01', employeeId: '1024' };
   assert.deepEqual(seen[0].where, where); assert.deepEqual(seen[1].where, where);
   assert.equal(combined.body.latestDate, '2024-03-02');
 
   for (const [query, expected] of [
-    ['?from=2024-02-29', { occurredAtLocal: { gte: '2024-02-29' } }],
+    ['?from=2024-02-29', { attendanceDate: { gte: '2024-02-29' } }],
     ['?branchId=BRANCH-02', { branchId: 'BRANCH-02' }],
     ['?employeeId=1024', { employeeId: '1024' }],
   ]) {
@@ -552,8 +635,8 @@ test('records apply each filter alone or combined to both rows and latestDate', 
     assert.deepEqual(seen[0].where, expected); assert.deepEqual(seen[1].where, expected);
   }
 
-  f.db.attendanceRecord.findMany = async () => [];
-  f.db.attendanceRecord.aggregate = async () => ({ _max: { occurredAtLocal: null } });
+  f.db.dailyAttendance.findMany = async () => [];
+  f.db.dailyAttendance.aggregate = async () => ({ _max: { attendanceDate: null } });
   assert.deepEqual((await get('?branchId=MISSING')).body, { ok: true, latestDate: null, records: [] });
 
   for (const query of ['?branch=1', '?branchId=a&branchId=b', '?employeeId=', '?from=2024-02-30']) {
@@ -565,31 +648,29 @@ test('export treats from as optional, combines filters, and sanitizes the downlo
   const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
   const bom = String.fromCharCode(0xfeff);
   const seen = [];
-  f.db.attendanceRecord.findMany = async (query) => { seen.push(query); return [stored(1)]; };
+  f.db.dailyAttendance.findMany = async (query) => { seen.push(query); return [stored(1)]; };
   const exportCsv = async (query, response = new MockResponse()) => {
     await invoke(f.records, 'GET', '/records/export', request(`/api/v1/attendance/records/export${query}`, headers), response);
     return response;
   };
 
   const all = await exportCsv('');
-  assert.equal(seen[0].where.occurredAtLocal, undefined);
+  assert.equal(seen[0].where.attendanceDate, undefined);
   assert.equal(seen[0].where.branchId, undefined);
-  assert.ok(seen[0].where.receivedAtUtc.lte instanceof Date);
   assert.equal(all.headers['content-type'], 'text/csv; charset=utf-8');
   assert.equal(all.headers['content-disposition'], 'attachment; filename="attendance-all.csv"');
   const csv = all.chunks.join('');
   assert.ok(csv.startsWith(bom));
-  assert.equal(csv.split('\r\n')[0], bom + ['مفتاح السجل', 'رقم الموظف', 'رقم الفرع', 'اسم الفرع', 'الجهاز',
-    'التاريخ والوقت المحلي', 'المنطقة الزمنية', 'البصمة', 'الحالة', 'وقت الاستلام UTC'].join(','));
+  assert.equal(csv.split('\r\n')[0], bom + ['Name', 'Date', 'Timetable', 'On duty', 'Off duty', 'Clock In', 'Clock Out',
+    'Late', 'Early', 'Absent', 'Department', 'ATT_Time'].join(','));
   assert.equal(csv.split('\r\n').length, 3);
   assert.equal(all.writableEnded, true);
 
   seen.length = 0;
   const filtered = await exportCsv('?from=2024-02-29&branchId=BRANCH-01&employeeId=1024');
-  assert.equal(seen[0].where.occurredAtLocal.gte, '2024-02-29');
+  assert.equal(seen[0].where.attendanceDate.gte, '2024-02-29');
   assert.equal(seen[0].where.branchId, 'BRANCH-01');
   assert.equal(seen[0].where.employeeId, '1024');
-  assert.ok(seen[0].where.receivedAtUtc.lte instanceof Date);
   assert.equal(filtered.headers['content-disposition'], 'attachment; filename="attendance-2024-02-29-BRANCH-01-1024.csv"');
 
   const arabic = await exportCsv(`?employeeId=${encodeURIComponent('موظف/1024')}`);
@@ -597,22 +678,22 @@ test('export treats from as optional, combines filters, and sanitizes the downlo
   const long = await exportCsv(`?employeeId=${'a'.repeat(128)}`);
   assert.equal(long.headers['content-disposition'], `attachment; filename="attendance-all-${'a'.repeat(64)}.csv"`);
 
-  f.db.attendanceRecord.findMany = async () => [];
+  f.db.dailyAttendance.findMany = async () => [];
   await assert.rejects(() => exportCsv('?branchId=MISSING'), (error) => error.status === 404 && error.code === 'NO_RECORDS');
   await assert.rejects(() => exportCsv('?limit=10'), status(400));
 });
 
 test('CSV streams 1000-row keyset batches and handles backpressure/disconnect', async () => {
   const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin); let batches = 0;
-  f.db.attendanceRecord.findMany = async (query) => {
+  f.db.dailyAttendance.findMany = async (query) => {
     assert.equal(query.take, 1000); batches++;
     if (batches === 1) {
-      assert.equal(query.where.occurredAtLocal.gte, '2024-02-29');
+      assert.equal(query.where.attendanceDate.gte, '2024-02-29');
       assert.equal(query.where.branchId, 'BRANCH-01'); assert.equal(query.where.employeeId, '1024');
-      return Array.from({ length: 1000 }, (_, index) => stored(2000 - index));
+      return Array.from({ length: 1000 }, (_, index) => ({ ...stored(2000 - index), employeeName: index === 0 ? '=FORMULA' : null }));
     }
     assert.equal(query.where.AND[0].branchId, 'BRANCH-01'); assert.equal(query.where.AND[0].employeeId, '1024');
-    assert.equal(query.where.AND[1].OR[1].recordKey.lt, stored(1001).recordKey);
+    assert.equal(query.where.AND[1].OR[2].id.lt, stored(1001).id);
     return [stored(1000)];
   };
   const response = new MockResponse(); response.backpressure = true;
@@ -633,7 +714,43 @@ test('additive SQLite migration creates session tables and global indexes withou
     db.exec(readFileSync(new URL('../prisma/migrations/202611080002_oidc_sessions_records/migration.sql', import.meta.url), 'utf8'));
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM Branch').get().count, 1);
     for (const table of ['Session', 'AuthTransaction']) assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
-    for (const index of ['AttendanceRecord_occurredAtUtc_recordKey_idx', 'AttendanceRecord_occurredAtLocal_idx']) assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(index));
+    assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get('AttendanceRecord_occurredAtLocal_idx'));
+  } finally { db.close(); }
+});
+
+test('employee-name migration adds the name table and lookup index without touching attendance rows', () => {
+  const db = new Database(':memory:');
+  try {
+    for (const migration of ['202611080001_init', '202611080002_oidc_sessions_records',
+      '202611150001_admin_accounts', '202611150002_employee_names']) {
+      db.exec(readFileSync(new URL(`../prisma/migrations/${migration}/migration.sql`, import.meta.url), 'utf8'));
+    }
+    assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='Employee'").get());
+    assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='AttendanceRecord_employeeId_idx'").get());
+    db.exec("INSERT INTO Employee (id, name, updatedAt) VALUES ('5667', 'أحمد محمد', CURRENT_TIMESTAMP)");
+    assert.equal(db.prepare('SELECT name FROM Employee WHERE id = ?').get('5667').name, 'أحمد محمد');
+  } finally { db.close(); }
+});
+
+test('attendance processing migration replaces raw status/time columns and creates shift/report/statistics tables', () => {
+  const db = new Database(':memory:');
+  try {
+    for (const migration of ['202611080001_init', '202611080002_oidc_sessions_records', '202611150001_admin_accounts', '202611150002_employee_names']) {
+      db.exec(readFileSync(new URL(`../prisma/migrations/${migration}/migration.sql`, import.meta.url), 'utf8'));
+    }
+    db.exec("INSERT INTO Branch (id, name, apiTokenHash) VALUES ('b1', 'Branch', 'hash')");
+    db.exec("INSERT INTO Device (branchId, id, model, ipAddress) VALUES ('b1', 'd1', 'K30', '127.0.0.1')");
+    db.exec("INSERT INTO Employee (id, name, updatedAt) VALUES ('e1', 'Employee', CURRENT_TIMESTAMP)");
+    db.exec("INSERT INTO AttendanceRecord (recordKey, branchId, deviceId, employeeId, deviceRecordUid, occurredAtUtc, occurredAtLocal, timeZone, status, punch, schemaVersion, deviceIp, deviceModel, sentAtUtc) VALUES ('k1', 'b1', 'd1', 'e1', 1, CURRENT_TIMESTAMP, '2026-11-21T08:00:00', 'Africa/Cairo', 0, 0, 1, '127.0.0.1', 'K30', CURRENT_TIMESTAMP)");
+    db.exec(readFileSync(new URL('../prisma/migrations/202611210001_attendance_processing/migration.sql', import.meta.url), 'utf8'));
+    const columns = db.prepare("PRAGMA table_info('AttendanceRecord')").all().map((row) => row.name);
+    assert.ok(columns.includes('employeeName') && columns.includes('occurredAtLocal'));
+    assert.ok(!columns.includes('status') && !columns.includes('timeZone') && !columns.includes('occurredAtUtc'));
+    assert.equal(db.prepare('SELECT employeeName FROM AttendanceRecord WHERE recordKey = ?').get('k1').employeeName, 'Employee');
+    assert.equal(db.prepare('SELECT shift1OnDutyMinutes FROM Branch WHERE id = ?').get('b1').shift1OnDutyMinutes, 60);
+    for (const table of ['DailyAttendance', 'EmployeeShiftAssignment', 'BranchAttendanceStatistics']) {
+      assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table));
+    }
   } finally { db.close(); }
 });
 test('admin accounts list profiles with branch names and no credential material', async () => {
@@ -711,4 +828,77 @@ test('admin deletion refuses self and revokes the deleted account sessions', asy
   assert.equal(f.admins.has(other.id), false);
   assert.equal([...f.sessions.values()].some((session) => session.adminId === other.id), false);
   assert.equal(f.admins.size, 1);
+});
+
+test('employee names are company-wide, resolved on records and CSV, and removable without touching history', async () => {
+  const f = fixture(); const admin = await f.addAdmin(); const headers = await f.authHeaders(admin);
+  const table = () => invoke(f.employeesRouter, 'GET', '/employees', request('/api/v1/attendance/employees', headers));
+  const unassigned = () => invoke(f.employeesRouter, 'GET', '/employees/unassigned',
+    request('/api/v1/attendance/employees/unassigned', headers));
+  const put = (body) => invoke(f.employeesRouter, 'PUT', '/employees',
+    request('/api/v1/attendance/employees', { ...headers, 'content-type': 'application/json' }, 'PUT', body));
+  const remove = (employeeId) => invoke(f.employeesRouter, 'DELETE', '/employees',
+    request(`/api/v1/attendance/employees?employeeId=${encodeURIComponent(employeeId)}`, headers, 'DELETE'));
+
+  await assert.rejects(() => invoke(f.employeesRouter, 'GET', '/employees',
+    request('/api/v1/attendance/employees')), status(401));
+  assert.deepEqual((await table()).body, { ok: true, employees: [] });
+
+  const created = await put({ employeeId: '5667', name: 'أحمد محمد' });
+  assert.equal(created.statusCode, 201);
+  assert.deepEqual(created.body.employee, {
+    employeeId: '5667', name: 'أحمد محمد', department: null,
+    createdAt: created.body.employee.createdAt, updatedAt: created.body.employee.updatedAt,
+  });
+  assert.equal(f.employeeRows.get('5667').name, 'أحمد محمد');
+
+  const renamed = await put({ employeeId: '5667', name: 'أحمد علي' });
+  assert.equal(renamed.statusCode, 200);
+  assert.equal(renamed.body.employee.name, 'أحمد علي');
+
+  f.attendance.push(
+    { branchId: 'branch', deviceId: 'device', employeeId: '5667', occurredAtLocal: '2024-02-28T08:00:00' },
+    { branchId: 'branch', deviceId: 'device', employeeId: '9999', occurredAtLocal: '2024-03-01T09:00:00' },
+  );
+  assert.deepEqual((await table()).body.employees.map(({ employeeId, name, recordCount, lastRecordLocal }) =>
+    ({ employeeId, name, recordCount, lastRecordLocal })), [
+    { employeeId: '5667', name: 'أحمد علي', recordCount: 1, lastRecordLocal: '2024-02-28' },
+  ]);
+  assert.deepEqual((await unassigned()).body.employees, [
+    { employeeId: '9999', recordCount: 1, lastRecordLocal: '2024-03-01' },
+  ]);
+
+  f.db.dailyAttendance.findMany = async () => [
+    { ...stored(1), employeeId: '5667', employeeName: 'أحمد علي', attendanceDate: '2024-02-28' },
+    { ...stored(2), employeeId: '9999', attendanceDate: '2024-03-01' },
+  ];
+  f.db.dailyAttendance.aggregate = async () => ({ _max: { attendanceDate: '2024-03-01' } });
+  const records = await invoke(f.records, 'GET', '/records', request('/api/v1/attendance/records', headers));
+  assert.equal(records.body.records[0].employeeName, 'أحمد علي');
+  assert.equal(records.body.records[1].employeeName, null);
+
+  const response = new MockResponse();
+  await invoke(f.records, 'GET', '/records/export', request('/api/v1/attendance/records/export', headers), response);
+  const lines = response.chunks.join('').split('\r\n');
+  assert.ok(lines[1].includes('أحمد علي'));
+  assert.ok(!lines[2].includes('أحمد علي'));
+
+  for (const body of [
+    { employeeId: '', name: 'x' }, { employeeId: '1', name: '' }, { employeeId: ' 1', name: 'x' },
+    { employeeId: '1', name: 'x'.repeat(129) }, { employeeId: '1', name: 'x', extra: 1 }, { employeeId: 5, name: 'x' },
+  ]) {
+    await assert.rejects(() => put(body), (error) => error.status === 400 && error.code === 'INVALID_PAYLOAD');
+  }
+  await assert.rejects(() => remove('missing'), (error) => error.status === 404 && error.code === 'EMPLOYEE_NOT_FOUND');
+  await assert.rejects(() => invoke(f.employeesRouter, 'DELETE', '/employees',
+    request('/api/v1/attendance/employees', headers, 'DELETE')), status(400));
+  await assert.rejects(() => invoke(f.employeesRouter, 'DELETE', '/employees',
+    request('/api/v1/attendance/employees?employeeId=a&employeeId=b', headers, 'DELETE')), status(400));
+
+  assert.deepEqual((await remove('5667')).body, { ok: true });
+  assert.equal(f.attendance.length, 2);
+  assert.equal(f.employeeRows.has('5667'), false);
+  const after = await invoke(f.records, 'GET', '/records', request('/api/v1/attendance/records', headers));
+  assert.equal(after.body.records[0].employeeName, 'أحمد علي');
+  assert.deepEqual((await unassigned()).body.employees.map((row) => row.employeeId), ['9999', '5667']);
 });

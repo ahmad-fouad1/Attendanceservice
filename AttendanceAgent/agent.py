@@ -273,22 +273,47 @@ def iso_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def make_record_payload(record: Any, cfg: dict[str, Any], tz: ZoneInfo) -> dict[str, Any]:
-    occurred_utc = to_utc(record.timestamp, tz)
+def build_employee_names(users: Any) -> dict[str, str]:
+    """Build an in-memory device-profile map for the current sync cycle."""
+    names: dict[str, str] = {}
+    for user in users or []:
+        user_id = getattr(user, "user_id", None)
+        name = getattr(user, "name", None)
+        if user_id is None or not isinstance(name, str):
+            continue
+        name = name.strip()
+        if name:
+            names[str(user_id)] = name
+    return names
+
+
+def make_record_payload(
+    record: Any,
+    cfg: dict[str, Any],
+    tz: ZoneInfo,
+    employee_names: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    # UTC is still used locally for the scan window, but is intentionally not
+    # included in the wire record. The server will derive it from local time.
+    occurred_at_local = record.timestamp.isoformat(timespec="seconds")
     raw_uid = getattr(record, "uid", 0)
     try:
         device_record_uid = int(raw_uid or 0)
     except (TypeError, ValueError):
         device_record_uid = 0
 
-    # UID is included as extra context, but is not trusted as the sole unique identifier.
+    employee_id = str(record.user_id)
+    employee_name = (employee_names or {}).get(employee_id)
+
+    # Keep the idempotency key based only on fields transmitted in the record.
+    # The profile name is deliberately excluded so a renamed employee does not
+    # create a second attendance event.
     key_material = {
         "branchId": str(cfg["branch_id"]),
         "deviceId": str(cfg["device_id"]),
         "deviceRecordUid": device_record_uid,
-        "employeeId": str(record.user_id),
-        "occurredAtUtc": iso_utc(occurred_utc),
-        "status": int(record.status),
+        "employeeId": employee_id,
+        "occurredAtLocal": occurred_at_local,
         "punch": int(record.punch),
     }
     canonical = json.dumps(key_material, sort_keys=True, separators=(",", ":"))
@@ -296,14 +321,22 @@ def make_record_payload(record: Any, cfg: dict[str, Any], tz: ZoneInfo) -> dict[
 
     return {
         "recordKey": record_key,
-        **key_material,
-        "occurredAtLocal": record.timestamp.isoformat(timespec="seconds"),
-        "timeZone": cfg["timezone"],
+        "branchId": key_material["branchId"],
+        "deviceId": key_material["deviceId"],
+        "deviceRecordUid": key_material["deviceRecordUid"],
+        "employeeId": key_material["employeeId"],
+        "employeeName": employee_name,
+        "occurredAtLocal": key_material["occurredAtLocal"],
+        "punch": key_material["punch"],
     }
 
 
 def insert_records_and_advance_scan(
-    records: list[Any], cfg: dict[str, Any], tz: ZoneInfo, scan_started_utc: datetime
+    records: list[Any],
+    cfg: dict[str, Any],
+    tz: ZoneInfo,
+    scan_started_utc: datetime,
+    employee_names: dict[str, str] | None = None,
 ) -> tuple[int, int]:
     db = db_connect()
     inserted = 0
@@ -324,7 +357,7 @@ def insert_records_and_advance_scan(
                 if event_utc < cutoff:
                     continue
                 considered += 1
-                payload = make_record_payload(record, cfg, tz)
+                payload = make_record_payload(record, cfg, tz, employee_names)
                 cursor = db.execute(
                     "INSERT OR IGNORE INTO outbox(record_key, payload_json, created_at_utc) "
                     "VALUES(?, ?, ?)",
@@ -459,9 +492,19 @@ def sync_once(
         except Exception as exc:
             logger.warning("Could not read device clock: %s", exc)
 
+        users = connection.get_users()
+        employee_names = build_employee_names(users)
         records = connection.get_attendance()
-        considered, inserted = insert_records_and_advance_scan(records, cfg, tz, scan_started_utc)
-        summary.update(device_ok=True, device_records=len(records), eligible=considered, queued=inserted)
+        considered, inserted = insert_records_and_advance_scan(
+            records, cfg, tz, scan_started_utc, employee_names,
+        )
+        summary.update(
+            device_ok=True,
+            device_users=len(users),
+            device_records=len(records),
+            eligible=considered,
+            queued=inserted,
+        )
         logger.info(
             "Device read complete: device_records=%s eligible_in_window=%s newly_queued=%s",
             len(records), considered, inserted

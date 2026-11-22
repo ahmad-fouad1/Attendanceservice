@@ -13,15 +13,23 @@ export type LoginResult = { accessToken: string; expiresAt: string; admin: Admin
 
 export type AttendanceRecord = {
   recordKey: string;
-  employeeId: string | number;
-  branchId: string | number | null;
-  branchName: string | null;
-  deviceId: string | number;
-  occurredAtLocal: string;
-  timeZone: string;
-  status: string | number | null;
-  punch: number;
-  receivedAtUtc: string;
+  employeeId: string;
+  employeeName: string | null;
+  branchId: string;
+  branchName: string;
+  attendanceDate: string;
+  shiftNumber: number;
+  assignedShiftNumber: number | null;
+  department: string | null;
+  onDuty: string;
+  offDuty: string;
+  clockIn: string | null;
+  clockOut: string | null;
+  attTimeMinutes: number | null;
+  lateMinutes: number | null;
+  earlyMinutes: number | null;
+  overtimeMinutes: number;
+  attStatus: string | null;
 };
 
 export type RecordsResponse = {
@@ -33,11 +41,12 @@ export type RecordsResponse = {
 // Empty strings mean "no filter"; the client omits them because the API rejects blank values.
 export type RecordFilters = {
   from: string;
+  to: string;
   branchId: string;
   employeeId: string;
 };
 
-export const emptyFilters: RecordFilters = { from: '', branchId: '', employeeId: '' };
+export const emptyFilters: RecordFilters = { from: '', to: '', branchId: '', employeeId: '' };
 
 export type Branch = {
   id: string;
@@ -61,7 +70,28 @@ export type AdminAccount = AdminUser & {
   self: boolean;
 };
 
+export type EmployeeName = {
+  employeeId: string;
+  name: string;
+  department: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Employee = EmployeeName & {
+  recordCount: number;
+  lastRecordLocal: string | null;
+};
+
+export type UnassignedEmployee = {
+  employeeId: string;
+  recordCount: number;
+  lastRecordLocal: string | null;
+};
+
 export type CreatedBranch = { branch: Branch; apiToken: string | null };
+export type BranchShift = { number: number; onDuty: string; offDuty: string };
+export type BranchShiftInput = { shift1OnDuty: string; shift1OffDuty: string; shift2OnDuty: string; shift2OffDuty: string; shift3OnDuty: string; shift3OffDuty: string };
 
 type ErrorKind = 'http' | 'network' | 'timeout' | 'invalid';
 
@@ -99,11 +129,17 @@ function admin(value: unknown): value is AdminUser {
 
 function record(value: unknown): value is AttendanceRecord {
   return object(value) && typeof value.recordKey === 'string' && identifier(value.employeeId) &&
-    (value.branchId === null || identifier(value.branchId)) &&
-    (value.branchName === null || typeof value.branchName === 'string') && identifier(value.deviceId) &&
-    typeof value.occurredAtLocal === 'string' && typeof value.timeZone === 'string' &&
-    (value.status === null || identifier(value.status)) && Number.isInteger(value.punch) &&
-    typeof value.receivedAtUtc === 'string';
+    (value.employeeName === null || typeof value.employeeName === 'string') &&
+    identifier(value.branchId) && typeof value.branchName === 'string' &&
+    typeof value.attendanceDate === 'string' && Number.isInteger(value.shiftNumber) &&
+    (value.assignedShiftNumber === null || Number.isInteger(value.assignedShiftNumber)) &&
+    (value.department === null || typeof value.department === 'string') && typeof value.onDuty === 'string' &&
+    typeof value.offDuty === 'string' && (value.clockIn === null || typeof value.clockIn === 'string') &&
+    (value.clockOut === null || typeof value.clockOut === 'string') &&
+    (value.attTimeMinutes === null || Number.isInteger(value.attTimeMinutes)) &&
+    (value.lateMinutes === null || Number.isInteger(value.lateMinutes)) &&
+    (value.earlyMinutes === null || Number.isInteger(value.earlyMinutes)) &&
+    Number.isInteger(value.overtimeMinutes) && (value.attStatus === null || typeof value.attStatus === 'string');
 }
 
 function branch(value: unknown): value is Branch {
@@ -123,12 +159,30 @@ function adminAccount(value: unknown): value is AdminAccount {
   return (record.branchName === null || typeof record.branchName === 'string') && typeof record.self === 'boolean';
 }
 
+function employeeName(value: unknown): value is EmployeeName {
+  return object(value) && typeof value.employeeId === 'string' && typeof value.name === 'string' &&
+    (value.department === null || typeof value.department === 'string') &&
+    typeof value.createdAt === 'string' && typeof value.updatedAt === 'string';
+}
+
+function employee(value: unknown): value is Employee {
+  if (!employeeName(value)) return false;
+  const row = value as unknown as Record<string, unknown>;
+  return Number.isInteger(row.recordCount) &&
+    (row.lastRecordLocal === null || typeof row.lastRecordLocal === 'string');
+}
+
+function unassignedEmployee(value: unknown): value is UnassignedEmployee {
+  return object(value) && typeof value.employeeId === 'string' && Number.isInteger(value.recordCount) &&
+    (value.lastRecordLocal === null || typeof value.lastRecordLocal === 'string');
+}
+
 function listOf<T>(value: unknown, guard: (item: unknown) => item is T): T[] | null {
   return Array.isArray(value) && value.every(guard) ? value : null;
 }
 
 function applyFilters(url: URL, filters: RecordFilters): void {
-  for (const key of ['from', 'branchId', 'employeeId'] as const) {
+  for (const key of ['from', 'to', 'branchId', 'employeeId'] as const) {
     const value = filters[key].trim();
     if (value) url.searchParams.set(key, value);
   }
@@ -244,13 +298,27 @@ export function createApiClient(apiOrigin: string) {
         return branches;
       }, { token });
     },
-    async createBranch(token: string, input: { id: string; name: string }, signal: AbortSignal): Promise<CreatedBranch> {
+    async createBranch(token: string, input: { id: string; name: string } & BranchShiftInput, signal: AbortSignal): Promise<CreatedBranch> {
       return request(endpoint('attendance/branches'), signal, async response => {
         const value = await json(response);
         if (!branch(value.branch)) throw new ApiError('invalid');
         if (value.apiToken !== undefined && typeof value.apiToken !== 'string') throw new ApiError('invalid');
         return { branch: value.branch, apiToken: typeof value.apiToken === 'string' ? value.apiToken : null };
       }, { method: 'POST', token, body: input });
+    },
+    async shifts(token: string, branchId: string, signal: AbortSignal): Promise<BranchShift[]> {
+      return request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/shifts`), signal, async response => {
+        const value = await json(response);
+        if (!Array.isArray(value.shifts) || !value.shifts.every((shift: unknown) => object(shift) && Number.isInteger(shift.number) && typeof shift.onDuty === 'string' && typeof shift.offDuty === 'string')) throw new ApiError('invalid');
+        return value.shifts as BranchShift[];
+      }, { token });
+    },
+    async updateShifts(token: string, branchId: string, input: BranchShiftInput, signal: AbortSignal): Promise<BranchShift[]> {
+      return request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/shifts`), signal, async response => {
+        const value = await json(response);
+        if (!Array.isArray(value.shifts) || !value.shifts.every((shift: unknown) => object(shift) && Number.isInteger(shift.number) && typeof shift.onDuty === 'string' && typeof shift.offDuty === 'string')) throw new ApiError('invalid');
+        return value.shifts as BranchShift[];
+      }, { method: 'PUT', token, body: input });
     },
     async deleteBranch(token: string, branchId: string, signal: AbortSignal): Promise<void> {
       await request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}`), signal,
@@ -275,6 +343,34 @@ export function createApiClient(apiOrigin: string) {
     async deleteDevice(token: string, branchId: string, deviceId: string, signal: AbortSignal): Promise<void> {
       await request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/devices/${encodeURIComponent(deviceId)}`),
         signal, async response => { await json(response); }, { method: 'DELETE', token });
+    },
+    async employees(token: string, signal: AbortSignal): Promise<Employee[]> {
+      return request(endpoint('attendance/employees'), signal, async response => {
+        const value = await json(response);
+        const employees = listOf(value.employees, employee);
+        if (!employees) throw new ApiError('invalid');
+        return employees;
+      }, { token });
+    },
+    async unassignedEmployees(token: string, signal: AbortSignal): Promise<UnassignedEmployee[]> {
+      return request(endpoint('attendance/employees/unassigned'), signal, async response => {
+        const value = await json(response);
+        const employees = listOf(value.employees, unassignedEmployee);
+        if (!employees) throw new ApiError('invalid');
+        return employees;
+      }, { token });
+    },
+    async saveEmployee(token: string, input: { employeeId: string; name: string; department?: string | null }, signal: AbortSignal): Promise<EmployeeName> {
+      return request(endpoint('attendance/employees'), signal, async response => {
+        const value = await json(response);
+        if (!employeeName(value.employee)) throw new ApiError('invalid');
+        return value.employee;
+      }, { method: 'PUT', token, body: input });
+    },
+    async deleteEmployee(token: string, employeeId: string, signal: AbortSignal): Promise<void> {
+      const url = endpoint('attendance/employees');
+      url.searchParams.set('employeeId', employeeId);
+      await request(url, signal, async response => { await json(response); }, { method: 'DELETE', token });
     },
     async admins(token: string, signal: AbortSignal): Promise<AdminAccount[]> {
       return request(endpoint('attendance/admins'), signal, async response => {

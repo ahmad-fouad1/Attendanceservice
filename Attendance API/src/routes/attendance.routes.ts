@@ -9,7 +9,7 @@ import type { PrismaClient } from '#prisma-client';
 import { RequestError } from '../errors.js';
 import type { ApiFailure } from '../errors.js';
 import { validatePayload } from '../schemas/attendance.schema.js';
-import { countFutureRecords, ingestAttendance } from '../services/attendance.service.js';
+import { ingestAttendance } from '../services/attendance.service.js';
 import { findBranchIdByToken } from '../services/auth.service.js';
 
 type IngestResponse = { ok: true; accepted: number; duplicates: number } | ApiFailure;
@@ -46,8 +46,6 @@ export function createAttendanceRouter({ db, logger }: AttendanceRouterOptions):
     }
     const receivedAtUtc = new Date();
     const result = await ingestAttendance(db, payload, receivedAtUtc);
-    const futureCount = countFutureRecords(payload, receivedAtUtc);
-    if (futureCount) logger.warn({ event: 'future_attendance_timestamp', records: futureCount });
     res.status(200).json({ ok: true, ...result });
   };
 

@@ -9,7 +9,7 @@ services:
     env_file: ./Attendance API/.env.docker.development
     volumes:
       - attendance-dev-data:/data
-    command: ["node_modules/.bin/prisma", "db", "push"]
+    command: ["sh", "-c", "node_modules/.bin/prisma db push --accept-data-loss && node scripts/normalize-legacy-enums.mjs"]
     restart: "no"
 
   gateway:

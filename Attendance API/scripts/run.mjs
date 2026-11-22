@@ -25,6 +25,7 @@ const tsc = fileURLToPath(new URL('../node_modules/typescript/lib/tsc.js', impor
 const server = fileURLToPath(new URL('../dist/src/server.js', import.meta.url));
 const provision = fileURLToPath(new URL('../dist/scripts/provision.js', import.meta.url));
 const createAdmin = fileURLToPath(new URL('../dist/scripts/create-admin.js', import.meta.url));
+const normalizeLegacyEnums = fileURLToPath(new URL('../scripts/normalize-legacy-enums.mjs', import.meta.url));
 // Prisma Studio 7 rejects the relative `file:./...` form, so pass it an absolute file:/// URL.
 const databaseUrl = fileEnvironment.DATABASE_URL ?? '';
 if (action === 'studio' && !databaseUrl.startsWith('file:')) {
@@ -39,7 +40,10 @@ const commands = {
   generate: [node(prisma, 'generate')],
   build: [node(prisma, 'generate'), node(tsc)],
   typecheck: [node(prisma, 'generate'), node(tsc, '--noEmit')],
-  migrate: [node(prisma, 'db', 'push')],
+  migrate: [
+    node(prisma, 'db', 'push', ...(environment === 'development' ? ['--accept-data-loss'] : [])),
+    ...(environment === 'development' ? [node(normalizeLegacyEnums)] : []),
+  ],
   provision: [node(prisma, 'generate'), node(tsc), node(provision)],
   'create-admin': [node(prisma, 'generate'), node(tsc), node(createAdmin)],
   studio: [node(prisma, 'studio', '--port', '5555')],

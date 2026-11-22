@@ -6,7 +6,7 @@ Attendance has its own Express/SQLite API, React web application, Docker images 
 
 - `Attendance API/` — this project; Node 24, Express 5, Prisma 7, SQLite.
 - `../Attendance web/` — independent Arabic RTL React/Vite application.
-- `../AttendanceAgent/` — branch fingerprint collector; its bearer-token ingestion contract is unchanged.
+- `../AttendanceAgent/` — branch fingerprint collector; its bearer-token ingestion contract sends device-local punches and employee names.
 
 ## Authentication
 
@@ -169,8 +169,16 @@ Back up SQLite consistently while the API is stopped, including any WAL state, o
 | `POST /api/v1/auth/logout` | Administrator bearer token | Revokes the current session |
 | `GET /api/v1/attendance/records?limit=50` | Administrator bearer token | Latest records and latest local date, both scoped to the optional filters |
 | `GET /api/v1/attendance/records/export` | Administrator bearer token | Streamed UTF-8 BOM CSV of every record matching the optional filters |
+| `GET /api/v1/attendance/employees` | Administrator bearer token | Named employees with record counts and latest local date |
+| `GET /api/v1/attendance/employees/unassigned` | Administrator bearer token | Employee ids present in attendance with no assigned name |
+| `PUT /api/v1/attendance/employees` | Administrator + exact Origin | Creates or renames a company-wide employee name |
+| `DELETE /api/v1/attendance/employees?employeeId=...` | Administrator + exact Origin | Removes a name while retaining attendance history |
 | `GET /api/v1/attendance/branches` | Administrator bearer token | Branches with device and record counts |
 | `POST /api/v1/attendance/branches` | Administrator + exact Origin | Creates a branch; returns the API token once unless one is supplied |
+| `GET /api/v1/attendance/branches/:branchId/shifts` | Administrator bearer token | Configured branch shift boundaries |
+| `PUT /api/v1/attendance/branches/:branchId/shifts` | Administrator + exact Origin | Updates the three configurable branch shifts |
+| `PUT /api/v1/attendance/branches/:branchId/employee-shifts` | Administrator + exact Origin | Assigns or clears an employee's expected shift |
+| `GET /api/v1/attendance/branches/:branchId/statistics` | Administrator bearer token | Current branch attendance statistics |
 | `DELETE /api/v1/attendance/branches/:branchId` | Administrator + exact Origin | Deletes an empty branch with no admin/device references |
 | `GET /api/v1/attendance/branches/:branchId/devices` | Administrator bearer token | Branch devices with record counts |
 | `POST /api/v1/attendance/branches/:branchId/devices` | Administrator + exact Origin | Registers a device |
@@ -185,6 +193,10 @@ Branch and device ids are 1-64 characters from `A-Z a-z 0-9 _ -`, starting with 
 
 Administrator creation requires a name, an 11-digit phone number starting with `0`, and an 8-128 character password; email, gender and branch are optional and branch assignment requires an existing branch. New accounts are ACTIVE immediately, so no approval step exists. Passwords are hashed with scrypt and never returned; a duplicate phone or email gives 409 and an unknown branch gives 404. Deletion refuses the signed-in account with 409 and removes the deleted account's sessions.
 
+Employee names are company-wide and keyed by the exact trimmed employee id (1-128 characters without control characters); ids may contain Arabic, spaces or slashes. Device packets may include a nullable `employeeName`; normalized daily attendance snapshots that name so removing a later directory mapping does not rewrite historical reports. `PUT /employees` remains an administrative name mapping and returns 201 for a new name or 200 for a rename.
+
+The agent attendance record contract is strict: each record contains `recordKey`, `branchId`, `deviceId`, `deviceRecordUid`, `employeeId`, nullable `employeeName`, `occurredAtLocal`, and `punch` (`0` for Clock In or `1` for Clock Out). Raw device `status`, `timeZone`, and `occurredAtUtc` are not accepted. The server stores raw events, normalizes one `DailyAttendance` row per employee/date/shift, and updates the branch statistics snapshot after the same transaction. Branches default to `01:00–09:00`, `09:00–17:00`, and `17:00–01:00`; each branch can edit those boundaries, and an employee's expected shift assignment is nullable.
+
 Record limits are integers from 1 to 500. `from`, `branchId` and `employeeId` are optional on both record endpoints, combine with AND, and unknown or duplicated query parameters are rejected. `from` is a real calendar date in `YYYY-MM-DD` format compared to stored device-local dates, not the browser or server timezone; `branchId` follows the branch identifier format; `employeeId` is an exact match on a trimmed 1-128 character string without control characters. `latestDate` is the maximum local date among the filtered records. Export ignores `limit`, streams every matching record, and names the file `attendance-<from|all>-<branchId>-<employeeId>.csv` using identifier-safe characters only. No matching records gives 404 on export and an empty list on the table. CSV values are quoted/escaped and spreadsheet-formula inputs neutralized. Authentication/data responses are not cached.
 
 ## Verification checklist
@@ -192,6 +204,7 @@ Record limits are integers from 1 to 500. `from`, `branchId` and `employeeId` ar
 - Sign-in with a correct password, a wrong password, an unknown phone and a non-ACTIVE account; logout; an expired or revoked token.
 - List 25/50/100, empty database, refresh, invalid dates/limits, CSV from selected date and a date with no records.
 - Filter the table and the CSV by date, branch and employee id separately and combined; an unknown branch or employee gives an empty table and a 404 export; clearing the filters restores every record.
+- Assign, rename and remove an employee name; records show the name with the id, unnamed records show `غير مسمّى`, and the CSV includes the name column. Removing a name leaves attendance history intact.
 - Ingestion bearer auth, duplicate ACKs and health probes unchanged.
 - A request from a foreign `Origin` and a disallowed CORS preflight are denied.
 - Production frontend build rejects local/insecure API URL.

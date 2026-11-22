@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, createApiClient, emptyFilters, errorMessage, isAbortError } from './api.ts';
 import type { AdminUser, AttendanceRecord, Branch, RecordFilters } from './api.ts';
-import { defaultExportDate, formatDate, formatNumber, formatReceived, isDate, localPunch, localToday, punchLabel } from './format.ts';
+import { defaultExportDate, formatDate, formatDateNumericNoYear, formatDurationMinutes, formatNumber, formatTime12, isDate, localToday } from './format.ts';
 import { Icon } from './Icons.tsx';
 import { SignIn } from './SignIn.tsx';
 import { BranchesView } from './Branches.tsx';
@@ -30,15 +30,25 @@ type ListState = {
 };
 
 function RecordRow({ record }: { record: AttendanceRecord }) {
-  const punchTime = localPunch(record.occurredAtLocal);
+  const duration = (value: number | null) => formatDurationMinutes(value);
   return <tr>
-    <td><span className="employee-id"><span className="employee-mark" aria-hidden="true">#</span><bdi>{record.employeeId}</bdi></span></td>
-    <td><span className="branch-name">{record.branchName || 'فرع غير محدد'}</span><span className="cell-secondary">رقم الفرع: <bdi>{record.branchId ?? 'غير متاح'}</bdi></span></td>
-    <td><bdi className="device-id">{record.deviceId}</bdi></td>
-    <td><span className="punch-time" dir="ltr">{punchTime.time}</span><span className="cell-secondary" dir="ltr">{punchTime.date}</span></td>
-    <td><span className={`punch-badge ${record.punch === 0 ? 'in' : record.punch === 1 ? 'out' : 'other'}`}><span aria-hidden="true" />{punchLabel(record.punch)}</span></td>
-    <td><bdi className="zone">{record.timeZone || 'غير متاح'}</bdi></td>
-    <td><span className="received-time">{formatReceived(record.receivedAtUtc)}</span></td>
+    <td className="attendance-employee-cell">
+      <span className={`employee-name ${record.employeeName ? '' : 'unnamed'}`}>{record.employeeName || 'غير مسمّى'}</span>
+      <span className="cell-secondary">الرقم: <bdi>{record.employeeId}</bdi></span>
+    </td>
+    <td className="attendance-branch-cell"><span className="branch-name">{record.branchName}</span><span className="cell-secondary"><bdi>{record.branchId}</bdi></span></td>
+    <td className="attendance-date-cell"><span className="date-badge" dir="ltr">{formatDateNumericNoYear(record.attendanceDate)}</span><span className="cell-secondary">وردية {record.shiftNumber}</span></td>
+    <td className="attendance-shift-cell"><span className="cell-secondary">بداية <bdi dir="ltr">{formatTime12(record.onDuty)}</bdi></span><span className="cell-secondary">نهاية <bdi dir="ltr">{formatTime12(record.offDuty)}</bdi></span></td>
+    <td className="attendance-punch-cell"><div className="punch-pair"><span className="punch-value"><small>حضور</small><bdi dir="ltr">{formatTime12(record.clockIn)}</bdi></span><span className="punch-value punch-out"><small>انصراف</small><bdi dir="ltr">{formatTime12(record.clockOut)}</bdi></span></div></td>
+    <td className="attendance-work-cell">
+      <table className="work-metrics-table" aria-label="العمل والتأخير">
+        <tbody>
+          <tr><th scope="col">ATT Time</th><th scope="col">Late</th><th scope="col">Early</th></tr>
+          <tr><td dir="ltr">{duration(record.attTimeMinutes)}</td><td dir="ltr">{duration(record.lateMinutes)}</td><td dir="ltr">{duration(record.earlyMinutes)}</td></tr>
+        </tbody>
+      </table>
+    </td>
+    <td className="attendance-status-cell"><span className={`state-chip ${record.attStatus === 'COMPLETE_SHIFT' ? 'active' : 'inactive'}`}>{record.attStatus ?? '—'}</span><span className="cell-secondary">Overtime {duration(record.overtimeMinutes)}</span></td>
   </tr>;
 }
 
@@ -191,13 +201,18 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
     setLimit(value);
   }
 
-  const dateInvalid = Boolean(draft.from && (!isDate(draft.from) || draft.from > today));
-  const filtersActive = Boolean(applied.from || applied.branchId || applied.employeeId);
-  const pendingChanges = draft.from !== applied.from || draft.branchId !== applied.branchId || draft.employeeId.trim() !== applied.employeeId;
+  const dateInvalid = Boolean(
+    (draft.from && (!isDate(draft.from) || draft.from > today)) ||
+    (draft.to && (!isDate(draft.to) || draft.to > today)) ||
+    (draft.from && draft.to && draft.from > draft.to),
+  );
+  const filtersActive = Boolean(applied.from || applied.to || applied.branchId || applied.employeeId);
+  const pendingChanges = draft.from !== applied.from || draft.to !== applied.to || draft.branchId !== applied.branchId || draft.employeeId.trim() !== applied.employeeId;
   const formDisabled = logoutBusy || exportBusy || !online;
   const appliedBranch = branches.find(branch => branch.id === applied.branchId);
   const appliedSummary = [
     applied.from && `من ${formatDate(applied.from)}`,
+    applied.to && `إلى ${formatDate(applied.to)}`,
     applied.branchId && `الفرع: ${appliedBranch?.name ?? applied.branchId}`,
     applied.employeeId && `الموظف: ${applied.employeeId}`,
   ].filter(Boolean).join(' · ');
@@ -205,10 +220,10 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
   function submitFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (dateInvalid || formDisabled) return;
-    const next: RecordFilters = { from: draft.from, branchId: draft.branchId, employeeId: draft.employeeId.trim() };
+    const next: RecordFilters = { from: draft.from, to: draft.to, branchId: draft.branchId, employeeId: draft.employeeId.trim() };
     setDraft(next);
     setExportNotice(null);
-    if (next.from === applied.from && next.branchId === applied.branchId && next.employeeId === applied.employeeId) return;
+    if (next.from === applied.from && next.to === applied.to && next.branchId === applied.branchId && next.employeeId === applied.employeeId) return;
     setApplied(next);
   }
 
@@ -236,7 +251,7 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
       downloads.current.set(url, timer);
       const anchor = document.createElement('a');
       anchor.href = url;
-      const name = ['سجلات-الحضور', applied.from || 'الكل', applied.branchId,
+      const name = ['سجلات-الحضور', applied.from || 'بداية', applied.to || 'الكل', applied.branchId,
         applied.employeeId.replace(/[^\p{L}\p{N}_-]/gu, '').slice(0, 64)].filter(Boolean).join('-');
       anchor.download = `${name}.csv`;
       document.body.append(anchor);
@@ -312,7 +327,7 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
       <section className="overview" aria-labelledby="page-title">
         <div className="page-heading"><span className="eyebrow"><span className="small-line" />إدارة الحضور والانصراف</span><h1 id="page-title">سجلات الحضور</h1><p>كل بصمة في مكان واحد، لمتابعة أدقّ لفريقك.</p></div>
         <div className="stats">
-          <article className="stat-card"><div className="stat-icon sage"><Icon name="calendar" /></div><div><h2>{filtersActive ? 'تاريخ أحدث سجل مطابق' : 'تاريخ أحدث سجل'}</h2><strong className="stat-date">{list.loaded ? formatDate(list.latestDate) : '—'}</strong><span>بحسب وقت البصمة المحلي</span></div></article>
+          <article className="stat-card"><div className="stat-icon sage"><Icon name="calendar" /></div><div><h2>{filtersActive ? 'تاريخ أحدث سجل مطابق' : 'تاريخ أحدث سجل'}</h2><strong className="stat-date" dir="ltr">{list.loaded ? formatDateNumericNoYear(list.latestDate) : '—'}</strong><span>بحسب وقت البصمة المحلي</span></div></article>
           <article className="stat-card"><div className="stat-icon peach"><Icon name="records" /></div><div><h2>السجلات المعروضة</h2><strong className="stat-number">{list.loaded ? formatNumber(list.records.length) : '—'}<small> سجل</small></strong><span>من آخر {formatNumber(limit)} سجلاً{filtersActive ? ' مطابقاً للتصفية' : ''}</span></div></article>
         </div>
       </section>
@@ -324,6 +339,7 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
         <form className="management-form filter-form" onSubmit={submitFilters} aria-busy={list.loading}>
           <div className="management-fields">
             <div className="management-field"><label htmlFor="filter-from">من تاريخ</label><input id="filter-from" type="date" value={draft.from} max={today} disabled={formDisabled} aria-invalid={dateInvalid} aria-describedby="filter-hint" onChange={event => { dateTouched.current = true; setDraft({ ...draft, from: event.target.value }); setExportNotice(null); }} /></div>
+            <div className="management-field"><label htmlFor="filter-to">إلى تاريخ</label><input id="filter-to" type="date" value={draft.to} max={today} disabled={formDisabled} aria-invalid={dateInvalid} aria-describedby="filter-hint" onChange={event => { setDraft({ ...draft, to: event.target.value }); setExportNotice(null); }} /></div>
             <div className="management-field"><label htmlFor="filter-branch">الفرع</label><select id="filter-branch" value={draft.branchId} disabled={formDisabled || branchLoad.loading} onChange={event => { setDraft({ ...draft, branchId: event.target.value }); setExportNotice(null); }}><option value="">كل الفروع</option>{branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></div>
             <div className="management-field"><label htmlFor="filter-employee">رقم الموظف</label><input id="filter-employee" value={draft.employeeId} maxLength={128} placeholder="فارغ = كل الموظفين" disabled={formDisabled} onChange={event => { setDraft({ ...draft, employeeId: event.target.value }); setExportNotice(null); }} /></div>
             <button type="submit" className="button button-primary" disabled={formDisabled || dateInvalid}><Icon name="check" />تطبيق التصفية</button>
@@ -348,7 +364,7 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
         <div className="list-announcement" role="status" aria-live="polite" aria-atomic="true">{list.loading ? 'جارٍ تحميل سجلات الحضور.' : list.message ? '' : list.loaded ? `تم تحميل ${formatNumber(list.records.length)} سجلاً${filtersActive ? ' مطابقاً للتصفية' : ''}.` : ''}</div>
         {list.message && <div className="notice notice-error list-error" role="alert"><Icon name="warning" /><span>{list.message}{list.loaded && ' البيانات الظاهرة من آخر تحميل ناجح.'}</span><button className="button button-outline" disabled={!online || list.loading || logoutBusy} onClick={refresh}>إعادة المحاولة</button></div>}
         <div className="table-scroll" role="region" aria-label="جدول سجلات الحضور؛ يمكن تمريره أفقياً" tabIndex={0} aria-busy={list.loading}>
-          <table><caption className="sr-only">آخر سجلات الحضور والانصراف، مع وقت البصمة والمنطقة الزمنية ووقت استلام السجل.</caption><thead><tr><th scope="col">الموظف</th><th scope="col">الفرع</th><th scope="col">الجهاز</th><th scope="col">وقت البصمة المحلي</th><th scope="col">الحالة</th><th scope="col">المنطقة الزمنية</th><th scope="col">وقت الاستلام<span className="th-secondary">بتوقيت جهازك</span></th></tr></thead><tbody>
+          <table className="attendance-table"><caption className="sr-only">ملخص الحضور اليومي حسب الموظف والوردية.</caption><thead><tr><th scope="col">الموظف</th><th scope="col">الفرع</th><th scope="col">التاريخ</th><th scope="col">الوردية</th><th scope="col">الحضور والانصراف</th><th scope="col">العمل والتأخير</th><th scope="col">الحالة</th></tr></thead><tbody>
             {list.loading && !list.loaded ? <SkeletonRows /> : list.records.map((record, index) => <RecordRow key={`${record.recordKey}-${index}`} record={record} />)}
           </tbody></table>
         </div>
@@ -356,7 +372,7 @@ export function App({ apiOrigin }: { apiOrigin: string }) {
           ? <button className="button button-outline" onClick={clearFilters} disabled={formDisabled}><Icon name="close" />مسح التصفية</button>
           : <button className="button button-outline" onClick={refresh} disabled={!online || logoutBusy}><Icon name="refresh" />تحديث السجلات</button>}</div>}
         {!list.loading && list.message && !list.loaded && <div className="empty-state compact"><span className="empty-symbol"><Icon name="warning" /></span><h3>لم نتمكّن من تحميل السجلات</h3><p>أعد المحاولة من الزر أعلاه بعد التحقق من الاتصال.</p></div>}
-        <div className="table-footer"><span><span className={`status-dot ${list.message || !online ? 'muted' : ''}`} aria-hidden="true" />{list.loading ? 'جارٍ جلب أحدث البيانات' : list.message || !online ? 'آخر بيانات متاحة' : 'البيانات محدّثة'}</span><span>{list.loaded ? `${formatNumber(list.records.length)} سجل معروض` : 'بانتظار السجلات'}<span className="footer-separator" aria-hidden="true">·</span>وقت البصمة بحسب منطقة الجهاز</span></div>
+        <div className="table-footer"><span><span className={`status-dot ${list.message || !online ? 'muted' : ''}`} aria-hidden="true" />{list.loading ? 'جارٍ جلب أحدث البيانات' : list.message || !online ? 'آخر بيانات متاحة' : 'البيانات محدّثة'}</span><span>{list.loaded ? `${formatNumber(list.records.length)} سجل معروض` : 'بانتظار السجلات'}<span className="footer-separator" aria-hidden="true">·</span>البيانات اليومية بحسب الوردية</span></div>
       </section>
       </>}
 

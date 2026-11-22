@@ -13,6 +13,7 @@ import { createAuthRouter } from './routes/auth.routes.js';
 import { createRecordsRouter } from './routes/records.routes.js';
 import { createBranchesRouter } from './routes/branches.routes.js';
 import { createAdminsRouter } from './routes/admins.routes.js';
+import { createEmployeesRouter } from './routes/employees.routes.js';
 import { humanBoundary } from './human-boundary.js';
 import type { AppConfig } from './config.js';
 
@@ -46,11 +47,13 @@ export function createApp({ db, config, logger = console }: AppOptions): Express
   app.use('/api/v1/attendance', createAttendanceRouter({ db, logger }));
   app.use('/api/v1/auth', humanBoundary(config, ['GET', 'POST']), createAuthRouter({ db }));
   app.use('/api/v1/attendance/records', humanBoundary(config, ['GET']));
-  app.use('/api/v1/attendance/branches', humanBoundary(config, ['GET', 'POST', 'DELETE']));
+  app.use('/api/v1/attendance/branches', humanBoundary(config, ['GET', 'POST', 'PUT', 'DELETE']));
   app.use('/api/v1/attendance/admins', humanBoundary(config, ['GET', 'POST', 'DELETE']));
+  app.use('/api/v1/attendance/employees', humanBoundary(config, ['GET', 'PUT', 'DELETE']));
   app.use('/api/v1/attendance', createRecordsRouter({ db }));
   app.use('/api/v1/attendance', createBranchesRouter({ db }));
   app.use('/api/v1/attendance', createAdminsRouter({ db }));
+  app.use('/api/v1/attendance', createEmployeesRouter({ db }));
   app.use(notFound);
   app.use(createErrorHandler(logger));
   return app;

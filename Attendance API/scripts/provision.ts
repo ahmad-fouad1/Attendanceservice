@@ -169,8 +169,21 @@ async function provision(): Promise<void> {
           data: { id: branchId, name: 'Local branch', apiTokenHash },
         });
       }
+      const now = new Date();
+      await transaction.branchAttendanceStatistics.upsert({
+        where: { branchId },
+        create: { branchId, periodYear: now.getUTCFullYear(), periodMonth: now.getUTCMonth() + 1 },
+        update: {},
+      });
+      const existingDevice = await transaction.device.findUnique({
+        where: { branchId },
+        select: { id: true },
+      });
+      if (existingDevice && existingDevice.id !== deviceId) {
+        throw new ProvisionError(`Branch ${JSON.stringify(branchId)} already has device ${JSON.stringify(existingDevice.id)}; one branch cannot have multiple devices.`);
+      }
       await transaction.device.upsert({
-        where: { branchId_id: { branchId, id: deviceId } },
+        where: { branchId },
         create: { branchId, id: deviceId, model: deviceModel, ipAddress: deviceIp },
         update: { model: deviceModel, ipAddress: deviceIp },
       });

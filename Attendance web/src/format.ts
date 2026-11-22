@@ -23,8 +23,33 @@ export function formatDate(value: string | null): string {
   return value && isDate(value) ? dateFormatter.format(new Date(`${value}T12:00:00`)) : 'لا توجد بيانات';
 }
 
+export function formatDateNumericNoYear(value: string | null): string {
+  if (!value || !isDate(value)) return '—';
+  return `${value.slice(8, 10)}/${value.slice(5, 7)}`;
+}
+
 export function formatNumber(value: number): string {
   return numbers.format(value);
+}
+
+export function formatDurationMinutes(value: number | null): string {
+  if (value === null) return '—';
+  if (value < 60) return `${value} m`;
+  const hours = Math.floor(value / 60);
+  const minutes = value % 60;
+  return minutes === 0 ? `${hours} h` : `${hours} h ${minutes} m`;
+}
+
+export function formatTime12(value: string | null): string {
+  if (!value) return '—';
+  const match = /(?:^|[T ])(\d{2}):(\d{2})/.exec(value);
+  if (!match) return 'غير متاح';
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 23 || minute > 59) return 'غير متاح';
+  const suffix = hour < 12 ? 'AM' : 'PM';
+  const displayHour = hour % 12 || 12;
+  return `${displayHour}:${String(minute).padStart(2, '0')} ${suffix}`;
 }
 
 export function punchLabel(punch: number): string {

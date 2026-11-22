@@ -6,18 +6,24 @@
 import type { AttendanceRecord, PrismaClient } from '#prisma-client';
 import { RequestError } from '../errors.js';
 import type { AttendanceInput, IngestPayload } from '../schemas/attendance.schema.js';
+import { rebuildDailyAttendance } from './attendance-processing.service.js';
 
 export interface IngestResult {
   accepted: number;
   duplicates: number;
 }
 
-const futureToleranceMs = 120000;
-
 function matchesRecord(stored: AttendanceRecord, incoming: AttendanceInput): boolean {
-  const fields = ['branchId', 'deviceId', 'employeeId', 'deviceRecordUid', 'occurredAtLocal', 'timeZone', 'status', 'punch'] as const;
-  return fields.every((field) => stored[field] === incoming[field])
-    && stored.occurredAtUtc.getTime() === new Date(incoming.occurredAtUtc).getTime();
+  const fields = ['branchId', 'deviceId', 'employeeId', 'deviceRecordUid', 'occurredAtLocal', 'punch'] as const;
+  return fields.every((field) => field === 'punch'
+    ? stored.punch === (incoming.punch === 0 ? 'CLOCK_IN' : 'CLOCK_OUT')
+    : stored[field] === incoming[field]);
+}
+
+function previousDate(value: string): string {
+  const date = new Date(`${value}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - 1);
+  return date.toISOString().slice(0, 10);
 }
 
 export async function ingestAttendance(db: PrismaClient, payload: IngestPayload, receivedAtUtc: Date): Promise<IngestResult> {
@@ -33,6 +39,8 @@ export async function ingestAttendance(db: PrismaClient, payload: IngestPayload,
     });
     const byKey = new Map(existing.map((record) => [record.recordKey, record]));
     const incoming: AttendanceRecord[] = [];
+    const affectedEmployees = new Set<string>();
+    const affectedDates = new Set<string>();
     for (const record of payload.records) {
       const stored = byKey.get(record.recordKey);
       if (stored) {
@@ -43,7 +51,7 @@ export async function ingestAttendance(db: PrismaClient, payload: IngestPayload,
       }
       const row: AttendanceRecord = {
         ...record,
-        occurredAtUtc: new Date(record.occurredAtUtc),
+        punch: record.punch === 0 ? 'CLOCK_IN' : 'CLOCK_OUT',
         schemaVersion: payload.schemaVersion,
         deviceIp: payload.deviceIp,
         deviceModel: payload.deviceModel,
@@ -52,13 +60,25 @@ export async function ingestAttendance(db: PrismaClient, payload: IngestPayload,
       };
       incoming.push(row);
       byKey.set(record.recordKey, row);
+      affectedEmployees.add(record.employeeId);
+      const date = record.occurredAtLocal.slice(0, 10);
+      affectedDates.add(date);
+      affectedDates.add(previousDate(date));
     }
     if (incoming.length) await tx.attendanceRecord.createMany({ data: incoming });
+    if (affectedEmployees.size) {
+      const branchConfig = await tx.branch.findUnique({
+        where: { id: payload.branchId },
+        select: {
+          id: true,
+          shift1OnDutyMinutes: true, shift1OffDutyMinutes: true,
+          shift2OnDutyMinutes: true, shift2OffDutyMinutes: true,
+          shift3OnDutyMinutes: true, shift3OffDutyMinutes: true,
+        },
+      });
+      if (!branchConfig) throw new RequestError(404, 'BRANCH_NOT_FOUND', 'Branch not found.');
+      await rebuildDailyAttendance(tx, branchConfig, [...affectedEmployees], [...affectedDates]);
+    }
     return { accepted: incoming.length, duplicates: payload.records.length - incoming.length };
   }, { maxWait: 10000, timeout: 10000 });
-}
-
-export function countFutureRecords(payload: IngestPayload, receivedAtUtc: Date): number {
-  const limit = receivedAtUtc.getTime() + futureToleranceMs;
-  return payload.records.filter((record) => new Date(record.occurredAtUtc).getTime() > limit).length;
 }

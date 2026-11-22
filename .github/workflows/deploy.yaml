@@ -50,6 +50,61 @@ jobs:
               -f deploy/compose.yaml \
               up -d --build
 
+            echo "Verifying database migration status..."
+            MIGRATE_ID=$(docker compose \
+              --env-file .env.production \
+              -f deploy/compose.yaml \
+              ps -a -q migrate)
+            if [ -z "$MIGRATE_ID" ]; then
+              echo "ERROR: migration container was not created."
+              exit 1
+            fi
+            MIGRATE_EXIT=$(docker inspect --format '{{.State.ExitCode}}' "$MIGRATE_ID")
+            if [ "$MIGRATE_EXIT" != "0" ]; then
+              echo "ERROR: database migration failed with exit code $MIGRATE_EXIT."
+              docker compose \
+                --env-file .env.production \
+                -f deploy/compose.yaml \
+                logs --no-color migrate
+              exit 1
+            fi
+            echo "Database migration completed successfully."
+
+            echo "Waiting for API health check..."
+            API_ID=$(docker compose \
+              --env-file .env.production \
+              -f deploy/compose.yaml \
+              ps -q api)
+            if [ -z "$API_ID" ]; then
+              echo "ERROR: API container was not created."
+              exit 1
+            fi
+            API_HEALTH=""
+            for attempt in $(seq 1 30); do
+              API_HEALTH=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$API_ID")
+              if [ "$API_HEALTH" = "healthy" ]; then
+                break
+              fi
+              if [ "$API_HEALTH" = "unhealthy" ] || [ "$API_HEALTH" = "missing" ]; then
+                echo "ERROR: API health check status is $API_HEALTH."
+                docker compose \
+                  --env-file .env.production \
+                  -f deploy/compose.yaml \
+                  logs --no-color api
+                exit 1
+              fi
+              sleep 2
+            done
+            if [ "$API_HEALTH" != "healthy" ]; then
+              echo "ERROR: API did not become healthy within 60 seconds (status: $API_HEALTH)."
+              docker compose \
+                --env-file .env.production \
+                -f deploy/compose.yaml \
+                logs --no-color api
+              exit 1
+            fi
+            echo "API is healthy."
+
             echo "Checking container status..."
             docker compose \
               --env-file .env.production \

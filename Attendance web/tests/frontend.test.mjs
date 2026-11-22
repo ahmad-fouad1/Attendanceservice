@@ -113,11 +113,53 @@ test('management API client validates branch, device, and admin payloads', async
   }
 });
 
+test('employee API client validates names and passes free-text ids safely', async () => {
+  const original = globalThis.fetch;
+  const requests = [];
+  const employee = {
+    employeeId: '5667', name: 'أحمد محمد', recordCount: 2, lastRecordLocal: '2026-11-15',
+    createdAt: '2026-11-15T00:00:00.000Z', updatedAt: '2026-11-15T00:00:00.000Z',
+  };
+  const unassigned = { employeeId: '1024/ب', recordCount: 1, lastRecordLocal: '2026-11-14' };
+  const reply = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  globalThis.fetch = async (url, options) => {
+    const parsed = new URL(String(url));
+    requests.push({ url: parsed, options });
+    if (options.method === 'PUT') return reply({ ok: true, employee: employee }, 201);
+    if (options.method === 'DELETE') return reply({ ok: true });
+    if (parsed.pathname.endsWith('/unassigned')) return reply({ ok: true, employees: [unassigned] });
+    return reply({ ok: true, employees: [employee] });
+  };
+  try {
+    const client = createApiClient('http://localhost:8000');
+    const signal = new AbortController().signal;
+    assert.deepEqual(await client.employees('token-abc', signal), [employee]);
+    assert.ok(requests[0].url.pathname.endsWith('/api/v1/attendance/employees'));
+    assert.deepEqual(await client.unassignedEmployees('token-abc', signal), [unassigned]);
+    assert.ok(requests[1].url.pathname.endsWith('/api/v1/attendance/employees/unassigned'));
+    assert.deepEqual(await client.saveEmployee('token-abc', { employeeId: '5667', name: 'أحمد محمد' }, signal), employee);
+    assert.equal(requests[2].options.method, 'PUT');
+    assert.deepEqual(JSON.parse(requests[2].options.body), { employeeId: '5667', name: 'أحمد محمد' });
+    await client.deleteEmployee('token-abc', '1024/ب', signal);
+    assert.equal(requests[3].options.method, 'DELETE');
+    assert.ok(requests[3].url.pathname.endsWith('/api/v1/attendance/employees'));
+    assert.equal(requests[3].url.searchParams.get('employeeId'), '1024/ب');
+    assert.equal(requests[3].options.headers.Authorization, 'Bearer token-abc');
+
+    globalThis.fetch = async () => reply({ ok: true, employees: [{ employeeId: '5667' }] });
+    await assert.rejects(client.employees('token-abc', signal), error => error instanceof ApiError && error.kind === 'invalid');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('records and export send only the applied filters, trimmed and never blank', async () => {
   const original = globalThis.fetch;
   const requests = [];
-  const record = { recordKey: 'k'.repeat(64), employeeId: '1024', branchId: 'BRANCH-01', branchName: 'الفرع', deviceId: 'K30-BRANCH-01',
-    occurredAtLocal: '2026-11-15T08:00:00', timeZone: 'UTC', status: 0, punch: 0, receivedAtUtc: '2026-11-15T08:00:01.000Z' };
+  const record = { recordKey: 'k'.repeat(36), employeeId: '1024', employeeName: 'أحمد محمد', branchId: 'BRANCH-01', branchName: 'الفرع',
+    attendanceDate: '2026-11-15', shiftNumber: 1, assignedShiftNumber: 1, actualShiftNumber: 1,
+    onDuty: '08:00', offDuty: '16:00', clockIn: '2026-11-15T08:00:00', clockOut: '2026-11-15T16:00:00',
+    attTimeMinutes: 480, lateMinutes: 0, earlyMinutes: 0, overtimeMinutes: 0, attStatus: 'COMPLETE_SHIFT' };
   globalThis.fetch = async (url) => {
     requests.push(new URL(String(url)));
     if (String(url).includes('/export')) return new Response('a,b\r\n1,2\r\n', { headers: { 'content-type': 'text/csv; charset=utf-8' } });
