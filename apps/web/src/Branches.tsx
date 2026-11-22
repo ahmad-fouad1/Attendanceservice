@@ -54,6 +54,7 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
   const [deviceForm, setDeviceForm] = useState({ id: '', model: '', ipAddress: '' });
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<ActionNotice>(null);
+  const [deviceNotice, setDeviceNotice] = useState<ActionNotice>(null);
   const [created, setCreated] = useState<{ branch: Branch; token: string | null } | null>(null);
   const [rotated, setRotated] = useState<{ branchName: string; deviceId: string; token: string } | null>(null);
   const [shiftDialog, setShiftDialog] = useState<{ branch: Branch; values: BranchShiftInput; loading: boolean; error: string } | null>(null);
@@ -115,6 +116,11 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
     setNotice({ text: failureText(error, messages), error: true });
   }
 
+  function reportDevice(error: unknown, messages: Record<string, string>): void {
+    if (unauthorized(error)) { onUnauthorized(); return; }
+    setDeviceNotice({ text: failureText(error, messages), error: true });
+  }
+
   async function addBranch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || !online) return;
@@ -158,28 +164,28 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
     const model = deviceForm.model.trim();
     const ipAddress = deviceForm.ipAddress.trim();
     if (!identifierPattern.test(id)) {
-      setNotice({ text: 'معرّف الجهاز يجب أن يبدأ بحرف أو رقم ويتكوّن من حروف أو أرقام أو _ أو - (حتى 64 حرفاً).', error: true });
+      setDeviceNotice({ text: 'معرّف الجهاز يجب أن يبدأ بحرف أو رقم ويتكوّن من حروف أو أرقام أو _ أو - (حتى 64 حرفاً).', error: true });
       return;
     }
     if (!model || model.length > 128) {
-      setNotice({ text: 'موديل الجهاز مطلوب وبحد أقصى 128 حرفاً.', error: true });
+      setDeviceNotice({ text: 'موديل الجهاز مطلوب وبحد أقصى 128 حرفاً.', error: true });
       return;
     }
     if (!looksLikeIp(ipAddress)) {
-      setNotice({ text: 'أدخل عنوان IP صالحاً (IPv4 أو IPv6).', error: true });
+      setDeviceNotice({ text: 'أدخل عنوان IP صالحاً (IPv4 أو IPv6).', error: true });
       return;
     }
     setBusy(true);
-    setNotice(null);
+    setDeviceNotice(null);
     try {
       await api.createDevice(token, selected, { id, model, ipAddress }, new AbortController().signal);
       if (!mounted.current) return;
       setDeviceForm({ id: '', model: '', ipAddress: '' });
       setRevision(value => value + 1);
-      setNotice({ text: 'تمت إضافة الجهاز بنجاح.', error: false });
+      setDeviceNotice({ text: 'تمت إضافة الجهاز بنجاح.', error: false });
     } catch (error) {
       if (!mounted.current) return;
-      report(error, {
+      reportDevice(error, {
         DEVICE_EXISTS: 'يوجد جهاز بهذا المعرّف في الفرع نفسه.',
         BRANCH_NOT_FOUND: 'لم يعد الفرع موجوداً. حدّث القائمة.',
       });
@@ -216,17 +222,17 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
   async function removeDevice(id: string) {
     if (busy || !online || !selected) return;
     setBusy(true);
-    setNotice(null);
+    setDeviceNotice(null);
     try {
       await api.deleteDevice(token, selected, id, new AbortController().signal);
       if (!mounted.current) return;
       setConfirming(null);
       setRevision(value => value + 1);
-      setNotice({ text: 'تم حذف الجهاز.', error: false });
+      setDeviceNotice({ text: 'تم حذف الجهاز.', error: false });
     } catch (error) {
       if (!mounted.current) return;
       setConfirming(null);
-      report(error, {
+      reportDevice(error, {
         DEVICE_HAS_RECORDS: 'لا يمكن حذف الجهاز لوجود سجلات حضور مرتبطة به.',
         DEVICE_NOT_FOUND: 'لم يعد الجهاز موجوداً. حدّث القائمة.',
       });
@@ -238,7 +244,7 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
   async function rotateDeviceToken(device: Device) {
     if (busy || !online || !selected) return;
     setBusy(true);
-    setNotice(null);
+    setDeviceNotice(null);
     try {
       const newToken = await api.rotateDeviceToken(token, selected, device.id, new AbortController().signal);
       if (!mounted.current) return;
@@ -253,7 +259,7 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
     } catch (error) {
       if (!mounted.current) return;
       setConfirming(null);
-      report(error, {
+      reportDevice(error, {
         DEVICE_NOT_FOUND: 'لم يعد الجهاز موجوداً. حدّث القائمة.',
         API_TOKEN_IN_USE: 'مفتاح الاتصال الجديد مستخدم بالفعل؛ أعد المحاولة.',
       });
@@ -364,13 +370,6 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
         <button className="token-dismiss" type="button" onClick={() => { setCreated(null); setCopyNotice(''); }}>إغلاق<Icon name="close" /></button>
       </div>}
 
-      {rotated && <div className="token-panel token-panel-warning" role="status">
-        <div className="token-heading"><Icon name="shield" /><div><strong>مفتاح API جديد لجهاز {rotated.deviceId} — {rotated.branchName}</strong><p>أُلغي المفتاح السابق فوراً. على جهاز الفرع، أعد تشغيل AttendanceAgent Setup واختر Replace ثم أدخل المفتاح الجديد. السجلات المعلّقة تبقى محفوظة حتى يستأنف الرفع.</p></div></div>
-        <div className="token-value"><code dir="ltr">{rotated.token}</code><button className="button button-outline" type="button" onClick={() => void copyRotatedToken()}><Icon name="copy" />نسخ</button></div>
-        {copyNotice && <p className="token-feedback" role="status">{copyNotice}</p>}
-        <button className="token-dismiss" type="button" onClick={() => { setRotated(null); setCopyNotice(''); }}>إغلاق<Icon name="close" /></button>
-      </div>}
-
       {notice && <div className={`notice ${notice.error ? 'notice-error' : 'notice-success'} management-notice`} role={notice.error ? 'alert' : 'status'}><Icon name={notice.error ? 'warning' : 'check'} /><span>{notice.text}</span></div>}
 
       {branchLoad.loading && !branchLoad.loaded ? <div className="empty-state compact" role="status"><span className="spinner" /><p>جارٍ تحميل الفروع…</p></div> : <div className="table-scroll" role="region" aria-label="جدول الفروع" tabIndex={0}>
@@ -417,8 +416,17 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
     <section className="records-panel device-management-panel" aria-labelledby="devices-title">
       <div className="records-toolbar device-management-toolbar">
         <div className="records-heading"><span className="section-mark" aria-hidden="true" /><div><h2 id="devices-title">أجهزة البصمة</h2><p>إعداد جهاز الفرع وإدارة مفتاح الاتصال به</p></div></div>
-        <div className="device-branch-control"><label htmlFor="branch-select">الفرع المحدد</label><select id="branch-select" className="branch-select" value={selected} disabled={formDisabled || branches.length === 0} onChange={event => { setConfirming(null); setNotice(null); setSelected(event.target.value); }}>{branches.length === 0 ? <option value="">لا توجد فروع</option> : branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></div>
+        <div className="device-branch-control"><label htmlFor="branch-select">الفرع المحدد</label><select id="branch-select" className="branch-select" value={selected} disabled={formDisabled || branches.length === 0} onChange={event => { setConfirming(null); setDeviceNotice(null); setSelected(event.target.value); }}>{branches.length === 0 ? <option value="">لا توجد فروع</option> : branches.map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}</select></div>
       </div>
+
+      {deviceNotice && <div className={`notice ${deviceNotice.error ? 'notice-error' : 'notice-success'} management-notice`} role={deviceNotice.error ? 'alert' : 'status'}><Icon name={deviceNotice.error ? 'warning' : 'check'} /><span>{deviceNotice.text}</span></div>}
+
+      {rotated && <div className="token-panel token-panel-warning" role="status">
+        <div className="token-heading"><Icon name="shield" /><div><strong>مفتاح API جديد لجهاز {rotated.deviceId} — {rotated.branchName}</strong><p>أُلغي المفتاح السابق فوراً. على جهاز الفرع، أعد تشغيل AttendanceAgent Setup واختر Replace ثم أدخل المفتاح الجديد. السجلات المعلّقة تبقى محفوظة حتى يستأنف الرفع.</p></div></div>
+        <div className="token-value"><code dir="ltr">{rotated.token}</code><button className="button button-outline" type="button" onClick={() => void copyRotatedToken()}><Icon name="copy" />نسخ</button></div>
+        {copyNotice && <p className="token-feedback" role="status">{copyNotice}</p>}
+        <button className="token-dismiss" type="button" onClick={() => { setRotated(null); setCopyNotice(''); }}>إغلاق<Icon name="close" /></button>
+      </div>}
 
       {selectedBranch && <div className="device-branch-summary">
         <span className="device-branch-summary-icon"><Icon name="branch" /></span>
@@ -429,7 +437,11 @@ export function BranchesView({ api, token, online, onUnauthorized }: {
 
       {deviceLoad.message && <div className="notice notice-error list-error" role="alert"><Icon name="warning" /><span>{deviceLoad.message}</span><button className="button button-outline" type="button" disabled={formDisabled || deviceLoad.loading} onClick={refresh}>إعادة المحاولة</button></div>}
 
-      {!selected && <div className="device-empty-state"><span className="device-empty-icon"><Icon name="branch" /></span><h3>ابدأ باختيار فرع</h3><p>اختر فرعاً من القائمة لعرض جهاز البصمة أو تسجيل جهاز جديد.</p></div>}
+      {!selected && branchLoad.loading && !branchLoad.loaded && <div className="device-loading-state" role="status"><span className="spinner" /><span>جارٍ تحميل الفروع…</span></div>}
+
+      {!selected && branchLoad.loaded && branches.length === 0 && <div className="device-empty-state"><span className="device-empty-icon"><Icon name="branch" /></span><h3>أضف فرعاً أولاً</h3><p>بعد إضافة الفرع من القسم أعلاه، يمكنك تسجيل جهاز البصمة وربط سجلاته به.</p></div>}
+
+      {!selected && branchLoad.loaded && branches.length > 0 && <div className="device-empty-state"><span className="device-empty-icon"><Icon name="branch" /></span><h3>ابدأ باختيار فرع</h3><p>اختر فرعاً من القائمة لعرض جهاز البصمة أو تسجيل جهاز جديد.</p></div>}
 
       {selected && deviceLoad.loading && !deviceLoad.loaded && <div className="device-loading-state" role="status"><span className="spinner" /><span>جارٍ تحميل جهاز الفرع…</span></div>}
 
