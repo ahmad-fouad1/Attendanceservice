@@ -374,6 +374,31 @@ export function createBranchesRouter({ db }: { db: PrismaClient }): Router {
     });
   });
 
+  router.put('/branches/:branchId/devices/:deviceId/api-token', admin, async (req, res) => {
+    const branchId = routeParam(req, 'branchId');
+    const deviceId = routeParam(req, 'deviceId');
+    const device = await db.device.findUnique({
+      where: { branchId_id: { branchId, id: deviceId } },
+      select: { id: true },
+    });
+    if (!device) throw new RequestError(404, 'DEVICE_NOT_FOUND', 'Device not found.');
+
+    const token = randomBytes(32).toString('base64url');
+    const apiTokenHash = createHash('sha256').update(token, 'utf8').digest('hex');
+    try {
+      await db.branch.update({ where: { id: branchId }, data: { apiTokenHash }, select: { id: true } });
+    } catch (error) {
+      if (errorCode(error) === 'P2002') {
+        throw new RequestError(409, 'API_TOKEN_IN_USE', 'This API token is already assigned to another branch.');
+      }
+      if (errorCode(error) === 'P2025') {
+        throw new RequestError(404, 'BRANCH_NOT_FOUND', 'Branch not found.');
+      }
+      throw error;
+    }
+    res.json({ ok: true, apiToken: token });
+  });
+
   router.delete('/branches/:branchId/devices/:deviceId', admin, async (req, res) => {
     const branchId = routeParam(req, 'branchId');
     const deviceId = routeParam(req, 'deviceId');

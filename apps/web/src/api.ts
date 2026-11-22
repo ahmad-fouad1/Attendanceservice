@@ -344,6 +344,14 @@ export function createApiClient(apiOrigin: string) {
       await request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/devices/${encodeURIComponent(deviceId)}`),
         signal, async response => { await json(response); }, { method: 'DELETE', token });
     },
+    async rotateDeviceToken(token: string, branchId: string, deviceId: string, signal: AbortSignal): Promise<string> {
+      return request(endpoint(`attendance/branches/${encodeURIComponent(branchId)}/devices/${encodeURIComponent(deviceId)}/api-token`),
+        signal, async response => {
+          const value = await json(response);
+          if (typeof value.apiToken !== 'string' || value.apiToken.length < 32) throw new ApiError('invalid');
+          return value.apiToken;
+        }, { method: 'PUT', token });
+    },
     async employees(token: string, signal: AbortSignal): Promise<Employee[]> {
       return request(endpoint('attendance/employees'), signal, async response => {
         const value = await json(response);

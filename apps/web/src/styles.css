@@ -428,6 +428,8 @@ tbody tr:last-child td { border-bottom: none; }
 .management-notice { margin: 4px 28px 16px; }
 .notice-success { background: var(--green-tint); color: #34532D; border: 1px solid #D8E4D2; }
 .token-panel { position: relative; margin: 8px 28px 16px; padding: 16px 18px; border: 1px solid #E7D9C9; border-radius: 12px; background: #FFFBF4; }
+.token-panel-warning { border-color: #E5C98D; background: #FFFAEA; }
+.token-panel-warning .token-heading .icon { color: #8B641D; }
 .token-heading { display: flex; gap: 11px; align-items: flex-start; }
 .token-heading .icon { color: var(--brown); }
 .token-heading strong { font-size: 13px; }
@@ -442,6 +444,8 @@ tbody tr:last-child td { border-bottom: none; }
 .employees-subheading.separated { margin-top: 30px; padding-top: 22px; border-top: 1px solid var(--line); }
 .records-heading h3 { font-size: 15px; line-height: 1.5; }
 .row-actions { text-align: end; white-space: nowrap; }
+.device-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.device-row-actions .button + .button { margin-inline-start: 0; }
 .row-actions .button { min-height: 38px; padding: 5px 12px; font-size: 11px; }
 .row-actions .button + .button { margin-inline-start: 8px; }
 .row-actions .icon { width: 15px; height: 15px; }

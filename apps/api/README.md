@@ -182,6 +182,7 @@ Back up SQLite consistently while the API is stopped, including any WAL state, o
 | `DELETE /api/v1/attendance/branches/:branchId` | Administrator + exact Origin | Deletes an empty branch with no admin/device references |
 | `GET /api/v1/attendance/branches/:branchId/devices` | Administrator bearer token | Branch devices with record counts |
 | `POST /api/v1/attendance/branches/:branchId/devices` | Administrator + exact Origin | Registers a device |
+| `PUT /api/v1/attendance/branches/:branchId/devices/:deviceId/api-token` | Administrator + exact Origin | Rotates the branch device's upload token and returns it once |
 | `DELETE /api/v1/attendance/branches/:branchId/devices/:deviceId` | Administrator + exact Origin | Deletes a device with no attendance history |
 | `GET /api/v1/attendance/admins` | Administrator bearer token | Administrator profiles with branch names |
 | `POST /api/v1/attendance/admins` | Administrator + exact Origin | Creates an immediately ACTIVE administrator |
@@ -189,7 +190,7 @@ Back up SQLite consistently while the API is stopped, including any WAL state, o
 
 Every ACTIVE administrator has full authority; there are no roles or per-endpoint permission tiers.
 
-Branch and device ids are 1-64 characters from `A-Z a-z 0-9 _ -`, starting with a letter or digit. Branch tokens are stored only as SHA-256 hashes; a generated token is returned once in the creation response. Deletion never removes attendance history: devices with records and branches with devices return 409, as do branches referenced by administrators.
+Branch and device ids are 1-64 characters from `A-Z a-z 0-9 _ -`, starting with a letter or digit. Branch tokens are stored only as SHA-256 hashes; a generated token is returned once when created or rotated. Rotation immediately invalidates the previous token, so update the agent configuration on the branch PC with the new token. Pending punches remain in the agent's local outbox until its configuration is updated and uploads resume. Deletion never removes attendance history: devices with records and branches with devices return 409, as do branches referenced by administrators.
 
 Administrator creation requires a name, an 11-digit phone number starting with `0`, and an 8-128 character password; email, gender and branch are optional and branch assignment requires an existing branch. New accounts are ACTIVE immediately, so no approval step exists. Passwords are hashed with scrypt and never returned; a duplicate phone or email gives 409 and an unknown branch gives 404. Deletion refuses the signed-in account with 409 and removes the deleted account's sessions.
 
