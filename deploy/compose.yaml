@@ -11,6 +11,7 @@ services:
     env_file: .env.production
     volumes:
       - attendance-data:/data
+    command: ["sh", "-c", "node_modules/.bin/prisma db push --accept-data-loss && node scripts/normalize-legacy-enums.mjs"]
     restart: "no"
 
   api:
